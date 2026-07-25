@@ -48,13 +48,19 @@ export default async function handler(
     const profileCacheKey = CacheKeys.profile(wallet)
     const cachedProfile   = cache.get<UserProfile>(profileCacheKey)
 
-    const [leaderboard, positions, trades, activity, freshProfile] = await Promise.all([
+    const [lbRes, posRes, tradeRes, actRes, profileRes] = await Promise.allSettled([
       polymarketAPI.getLeaderboard({ limit: 100, user: wallet, timePeriod }),
       polymarketAPI.getPositions({ user: wallet, limit: 200 }),
       polymarketAPI.getTrades({ user: wallet, limit: 200 }),
       polymarketAPI.getActivity({ user: wallet, limit: 100 }),
       cachedProfile ? Promise.resolve(null) : polymarketAPI.getProfile(wallet),
     ])
+
+    const leaderboard  = lbRes.status    === 'fulfilled' ? lbRes.value    : []
+    const positions    = posRes.status   === 'fulfilled' ? posRes.value   : []
+    const trades       = tradeRes.status === 'fulfilled' ? tradeRes.value : []
+    const activity     = actRes.status   === 'fulfilled' ? actRes.value   : []
+    const freshProfile = profileRes.status === 'fulfilled' ? profileRes.value : null
 
     const profile = cachedProfile ?? freshProfile
     if (freshProfile) cache.set(profileCacheKey, freshProfile, 5 * 60 * 1000)

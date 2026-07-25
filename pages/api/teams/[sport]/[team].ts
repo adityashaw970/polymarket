@@ -413,8 +413,8 @@ export default async function handler(
 
     // ── 2. For each event, fetch markets + optional orderbook analytics ────
 
-    const enrichedEvents = await Promise.all(
-      events.slice(0, 5).map(async (event) => {
+    const enrichedEvents = await pLimit(
+      events.slice(0, 5).map((event) => async () => {
         const markets = event.groupedMarkets ?? []
 
         const marketsWithAnalytics: MarketWithAnalytics[] = await pLimit(
@@ -456,7 +456,8 @@ export default async function handler(
           orderbookUrl: `/api/events/${event.slug}/orderbook`,
           markets: marketsWithAnalytics,
         }
-      })
+      }),
+      2
     )
 
     return res.status(200).json(

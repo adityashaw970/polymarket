@@ -21,7 +21,7 @@ interface LiveTokenData {
   hasLiveBook: boolean
 }
 
-interface LiveMarketData {
+export interface LiveMarketData {
   marketId: string
   conditionId: string
   title: string

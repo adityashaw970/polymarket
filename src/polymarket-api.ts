@@ -3,6 +3,7 @@ import {
   API_ENDPOINTS,
   RATE_LIMITS,
 } from './constants'
+import { cache, CACHE_TTL } from './cache'
 import {
   isValidConditionId,
   isValidWallet,
@@ -598,6 +599,10 @@ export class PolymarketAPI {
       throw new Error('Invalid wallet address')
     }
 
+    const cacheKey = `positions:${params.user}:${params.limit ?? 'all'}:${params.offset ?? 0}:${params.conditionId ?? ''}:${params.market ?? ''}:${params.sortBy ?? ''}:${params.sortDirection ?? ''}`
+    const cached = cache.get<UserPosition[]>(cacheKey)
+    if (cached) return cached
+
     await this.dataLimiter.wait()
 
     const url = buildUrl(API_ENDPOINTS.DATA_API, '/positions', {
@@ -611,7 +616,9 @@ export class PolymarketAPI {
     })
 
     const payload = await this.requestJson<unknown>(url)
-    return normalizeArray<RawPosition>(payload).map(normalizePosition)
+    const result = normalizeArray<RawPosition>(payload).map(normalizePosition)
+    cache.set(cacheKey, result, CACHE_TTL.POSITIONS ?? 2 * 60 * 1000)
+    return result
   }
 
   async getTrades(params: {
@@ -633,6 +640,10 @@ export class PolymarketAPI {
       throw new Error('Invalid condition ID')
     }
 
+    const cacheKey = `trades:${params.user ?? ''}:${params.limit ?? 'all'}:${params.offset ?? 0}:${params.conditionId ?? ''}:${params.market ?? ''}:${params.side ?? ''}:${params.sortBy ?? ''}:${params.sortDirection ?? ''}:${params.start ?? ''}:${params.end ?? ''}`
+    const cached = cache.get<UserTrade[]>(cacheKey)
+    if (cached) return cached
+
     await this.dataLimiter.wait()
 
     const url = buildUrl(API_ENDPOINTS.DATA_API, '/trades', {
@@ -648,7 +659,9 @@ export class PolymarketAPI {
     })
 
     const payload = await this.requestJson<unknown>(url)
-    return normalizeArray<RawTrade>(payload).map(normalizeTrade)
+    const result = normalizeArray<RawTrade>(payload).map(normalizeTrade)
+    cache.set(cacheKey, result, CACHE_TTL.TRADER_ACTIVITY ?? 3 * 60 * 1000)
+    return result
   }
 
   async getActivity(params: {
@@ -668,6 +681,10 @@ export class PolymarketAPI {
       throw new Error('Invalid wallet address')
     }
 
+    const cacheKey = `activity:${params.user}:${params.limit ?? 'all'}:${params.offset ?? 0}:${params.type ?? ''}:${params.conditionId ?? ''}:${params.market ?? ''}:${params.startTime ?? ''}:${params.endTime ?? ''}:${params.sortBy ?? ''}:${params.sortDirection ?? ''}:${params.side ?? ''}`
+    const cached = cache.get<UserActivity[]>(cacheKey)
+    if (cached) return cached
+
     await this.dataLimiter.wait()
 
     const url = buildUrl(API_ENDPOINTS.DATA_API, '/activity', {
@@ -685,17 +702,25 @@ export class PolymarketAPI {
     })
 
     const payload = await this.requestJson<unknown>(url)
-    return normalizeArray<RawActivity>(payload).map(normalizeActivity)
+    const result = normalizeArray<RawActivity>(payload).map(normalizeActivity)
+    cache.set(cacheKey, result, CACHE_TTL.TRADER_ACTIVITY ?? 3 * 60 * 1000)
+    return result
   }
 
   async getTradedCount(user: string): Promise<number> {
     if (!isValidWallet(user)) {
       throw new Error('Invalid wallet address')
     }
+    const cacheKey = `tradedCount:${user}`
+    const cached = cache.get<number>(cacheKey)
+    if (cached !== null && cached !== undefined) return cached
+
     await this.dataLimiter.wait()
     const url = buildUrl(API_ENDPOINTS.DATA_API, '/traded', { user })
     const payload = await this.requestJson<{ traded?: number }>(url)
-    return toNumber(payload?.traded)
+    const result = toNumber(payload?.traded)
+    cache.set(cacheKey, result, CACHE_TTL.TRADER_ACTIVITY ?? 3 * 60 * 1000)
+    return result
   }
 
   async getLeaderboard(params?: {
@@ -818,6 +843,10 @@ export class PolymarketAPI {
   }
 
   async getProfile(address: string): Promise<UserProfile | null> {
+    const cacheKey = `profile:${address}`
+    const cached = cache.get<UserProfile>(cacheKey)
+    if (cached) return cached
+
     try {
       const url = buildUrl(API_ENDPOINTS.GAMMA_API, '/public-profile', { address })
       const response = await fetch(url, { headers: { Accept: 'application/json' } })
@@ -831,7 +860,7 @@ export class PolymarketAPI {
         if (Number.isFinite(parsed) && parsed > 0) createdAt = parsed
       }
 
-      return {
+      const result: UserProfile = {
         address,
         username: (data.pseudonym || data.name) as string | undefined,
         displayName: (data.name || data.pseudonym) as string | undefined,
@@ -844,6 +873,8 @@ export class PolymarketAPI {
         pnl: 0,
         predictions: 0,
       }
+      cache.set(cacheKey, result, 10 * 60 * 1000) // 10 min cache
+      return result
     } catch {
       return null
     }

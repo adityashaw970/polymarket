@@ -1,4 +1,3 @@
-import { Head } from 'next/document';
 import dynamic from 'next/dynamic'
 
 const ScoutDashboard = dynamic(

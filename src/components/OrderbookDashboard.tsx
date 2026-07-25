@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { LiveOrderbookResponse } from '../../pages/api/live-orderbook'
+import { LiveOrderbookResponse, LiveMarketData } from '../../pages/api/live-orderbook'
 import { TopHoldersResponse } from '../../pages/api/top-holders'
 import { OrderBookAnalytics } from '../types'
 import { APIResponse } from '../types'
@@ -73,14 +73,14 @@ function MetricCard({ label, value, sub, tone = 'neutral', icon, large }: Metric
   }
   return (
     <div
-      className={`rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-3 shadow-lg ${glows[tone]} flex flex-col gap-1`}
+      className={`rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-3.5 shadow-lg ${glows[tone]} flex flex-col gap-1.5`}
     >
       <div className="flex items-center gap-1.5">
-        {icon && <span className="text-sm">{icon}</span>}
-        <span className="text-[10px] uppercase tracking-widest text-slate-500 font-medium">{label}</span>
+        {icon && <span className="text-base">{icon}</span>}
+        <span className="text-xs uppercase tracking-widest text-slate-500 font-semibold">{label}</span>
       </div>
-      <div className={`${large ? 'text-xl' : 'text-sm'} font-bold font-mono ${colors[tone]}`}>{value}</div>
-      {sub && <div className="text-[10px] text-slate-500 font-mono">{sub}</div>}
+      <div className={`${large ? 'text-2xl' : 'text-base'} font-bold font-mono ${colors[tone]}`}>{value}</div>
+      {sub && <div className="text-xs text-slate-500 font-mono">{sub}</div>}
     </div>
   )
 }
@@ -88,10 +88,10 @@ function MetricCard({ label, value, sub, tone = 'neutral', icon, large }: Metric
 // ── Section title ─────────────────────────────────────────────────────────────
 function SectionTitle({ children, icon }: { children: React.ReactNode; icon?: string }) {
   return (
-    <div className="flex items-center gap-2 mb-3">
-      {icon && <span className="text-base">{icon}</span>}
-      <span className="text-[11px] font-semibold uppercase tracking-[0.2em] text-slate-400">{children}</span>
-      <div className="flex-1 h-px bg-white/6" />
+    <div className="flex items-center gap-2 mb-4">
+      {icon && <span className="text-lg">{icon}</span>}
+      <span className="text-sm font-bold uppercase tracking-[0.18em] text-slate-300">{children}</span>
+      <div className="flex-1 h-px bg-white/8" />
     </div>
   )
 }
@@ -101,14 +101,14 @@ function ImbalanceBar({ imbalance }: { imbalance: number }) {
   const bidPct = clamp(((imbalance + 1) / 2) * 100, 2, 98)
   const askPct = 100 - bidPct
   return (
-    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-3">
+    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
       <div className="flex items-center justify-between mb-2">
-        <span className="text-[10px] uppercase tracking-widest text-slate-500 font-medium">Bid/Ask Imbalance</span>
-        <span className={`text-xs font-bold font-mono ${imbalance > 0 ? 'text-emerald-300' : 'text-rose-400'}`}>
+        <span className="text-xs uppercase tracking-widest text-slate-400 font-semibold">Bid/Ask Imbalance</span>
+        <span className={`text-sm font-bold font-mono ${imbalance > 0 ? 'text-emerald-300' : 'text-rose-400'}`}>
           {imbalance > 0 ? '+' : ''}{(imbalance * 100).toFixed(1)}%
         </span>
       </div>
-      <div className="flex h-4 rounded-full overflow-hidden gap-px">
+      <div className="flex h-5 rounded-full overflow-hidden gap-px">
         <div
           className="bg-linear-to-r from-emerald-500/70 to-emerald-400/40 transition-all duration-700 rounded-l-full"
           style={{ width: `${bidPct}%` }}
@@ -118,9 +118,9 @@ function ImbalanceBar({ imbalance }: { imbalance: number }) {
           style={{ width: `${askPct}%` }}
         />
       </div>
-      <div className="flex justify-between mt-1.5 text-[10px]">
-        <span className="text-emerald-400">Bids {bidPct.toFixed(0)}%</span>
-        <span className="text-rose-400">Asks {askPct.toFixed(0)}%</span>
+      <div className="flex justify-between mt-2 text-xs font-semibold">
+        <span className="text-emerald-400">▲ Bids {bidPct.toFixed(0)}%</span>
+        <span className="text-rose-400">Asks {askPct.toFixed(0)}% ▼</span>
       </div>
     </div>
   )
@@ -133,20 +133,20 @@ function ProbabilityGauge({ upProb }: { upProb: number }) {
   const color = upProb >= 0.65 ? '#34d399' : upProb <= 0.35 ? '#f87171' : '#fbbf24'
 
   return (
-    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-3">
-      <div className="text-[10px] uppercase tracking-widest text-slate-500 font-medium mb-2">Next Tick Probability</div>
+    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
+      <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-2">Next Tick Probability</div>
       <div className="flex items-center gap-3">
-        <div className="flex-1 h-3 rounded-full overflow-hidden bg-rose-500/20 relative">
+        <div className="flex-1 h-4 rounded-full overflow-hidden bg-rose-500/20 relative">
           <div
             className="absolute inset-y-0 left-0 rounded-full transition-all duration-700"
             style={{ width: `${pct}%`, background: color, opacity: 0.7 }}
           />
         </div>
-        <span className="text-base font-black font-mono" style={{ color }}>
+        <span className="text-lg font-black font-mono" style={{ color }}>
           {isUp ? '▲' : '▼'} {pct}%
         </span>
       </div>
-      <div className="flex justify-between mt-1 text-[10px] text-slate-500">
+      <div className="flex justify-between mt-2 text-xs text-slate-400 font-semibold">
         <span>↓ Down</span>
         <span>↑ Up</span>
       </div>
@@ -167,43 +167,41 @@ function DepthChart({
   const maxSize = Math.max(maxBid, maxAsk)
 
   return (
-    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-3">
-      <div className="text-[10px] uppercase tracking-widest text-slate-500 font-medium mb-2">Market Depth</div>
-      <div className="flex gap-3">
+    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
+      <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-3">Market Depth</div>
+      <div className="flex gap-4">
         {/* Bids */}
-        <div className="flex-1 space-y-0.5">
+        <div className="flex-1 space-y-1">
+          <div className="text-xs text-emerald-400 font-bold mb-1.5 uppercase tracking-wider">▲ Bids</div>
           {bids.slice(0, 8).map((level, i) => (
-            <div key={i} className="flex items-center gap-1.5 text-[10px]">
-              <span className="w-11 text-right font-mono text-emerald-400 shrink-0">{fmt(level.price, 3)}</span>
-              <div className="flex-1 h-3 rounded-sm overflow-hidden bg-white/3">
+            <div key={i} className="flex items-center gap-2 text-xs">
+              <span className="w-14 text-right font-mono text-emerald-400 shrink-0 font-semibold">{fmt(level.price, 3)}</span>
+              <div className="flex-1 h-4 rounded-sm overflow-hidden bg-white/3">
                 <div
                   className="h-full rounded-sm bg-emerald-400/40 transition-all duration-500"
                   style={{ width: `${(level.size / maxSize) * 100}%` }}
                 />
               </div>
-              <span className="w-10 text-right font-mono text-slate-400 shrink-0">{fmtNum(level.size, 0)}</span>
+              <span className="w-12 text-right font-mono text-slate-300 shrink-0">{fmtNum(level.size, 0)}</span>
             </div>
           ))}
         </div>
         {/* Asks */}
-        <div className="flex-1 space-y-0.5">
+        <div className="flex-1 space-y-1">
+          <div className="text-xs text-rose-400 font-bold mb-1.5 uppercase tracking-wider">▼ Asks</div>
           {asks.slice(0, 8).map((level, i) => (
-            <div key={i} className="flex items-center gap-1.5 text-[10px]">
-              <span className="w-10 font-mono text-slate-400 shrink-0">{fmtNum(level.size, 0)}</span>
-              <div className="flex-1 h-3 rounded-sm overflow-hidden bg-white/3">
+            <div key={i} className="flex items-center gap-2 text-xs">
+              <span className="w-12 font-mono text-slate-300 shrink-0">{fmtNum(level.size, 0)}</span>
+              <div className="flex-1 h-4 rounded-sm overflow-hidden bg-white/3">
                 <div
                   className="h-full rounded-sm bg-rose-400/40 transition-all duration-500"
                   style={{ width: `${(level.size / maxSize) * 100}%` }}
                 />
               </div>
-              <span className="w-11 font-mono text-rose-400 shrink-0">{fmt(level.price, 3)}</span>
+              <span className="w-14 font-mono text-rose-400 shrink-0 font-semibold">{fmt(level.price, 3)}</span>
             </div>
           ))}
         </div>
-      </div>
-      <div className="flex justify-between mt-1 text-[10px] text-slate-500 font-medium">
-        <span className="text-emerald-500">▲ BIDS</span>
-        <span className="text-rose-500">ASKS ▼</span>
       </div>
     </div>
   )
@@ -214,11 +212,11 @@ function ScoreBar({ label, score, max = 100, color }: { label: string; score: nu
   const pct = (score / max) * 100
   return (
     <div>
-      <div className="flex justify-between text-[10px] mb-1">
-        <span className="text-slate-400">{label}</span>
-        <span className="font-mono font-semibold text-white">{score.toFixed(0)}</span>
+      <div className="flex justify-between text-xs mb-1.5">
+        <span className="text-slate-300 font-medium">{label}</span>
+        <span className="font-mono font-bold text-white">{score.toFixed(0)}</span>
       </div>
-      <div className="h-1.5 rounded-full bg-white/6 overflow-hidden">
+      <div className="h-2.5 rounded-full bg-white/6 overflow-hidden">
         <div
           className="h-full rounded-full transition-all duration-700"
           style={{ width: `${pct}%`, background: color }}
@@ -237,19 +235,19 @@ function SlippageTable({ a }: { a: OrderBookAnalytics }) {
     { size: '$5K', buy: a.slippage5000, sell: a.sellSlippage5000 },
   ]
   return (
-    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-3">
-      <div className="text-[10px] uppercase tracking-widest text-slate-500 font-medium mb-2">Expected Slippage</div>
-      <div className="grid grid-cols-3 gap-x-2 text-[10px] text-slate-500 mb-1 font-medium">
-        <span>Size</span><span className="text-right">Buy</span><span className="text-right">Sell</span>
+    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
+      <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-3">Expected Slippage</div>
+      <div className="grid grid-cols-3 gap-x-3 text-xs text-slate-400 mb-2 font-bold uppercase tracking-wider">
+        <span>Size</span><span className="text-right text-emerald-400">▲ Buy</span><span className="text-right text-rose-400">▼ Sell</span>
       </div>
       {rows.map((r, i) => {
         const buyBad = r.buy > 2
         const sellBad = r.sell > 2
         return (
-          <div key={i} className="grid grid-cols-3 gap-x-2 text-[10px] font-mono py-0.5 border-t border-white/4">
-            <span className="text-slate-300">{r.size}</span>
-            <span className={`text-right ${buyBad ? 'text-rose-400' : 'text-emerald-300'}`}>{fmt(r.buy, 3)}%</span>
-            <span className={`text-right ${sellBad ? 'text-rose-400' : 'text-emerald-300'}`}>{fmt(r.sell, 3)}%</span>
+          <div key={i} className="grid grid-cols-3 gap-x-3 text-sm font-mono py-1.5 border-t border-white/5">
+            <span className="text-slate-200 font-semibold">{r.size}</span>
+            <span className={`text-right font-bold ${buyBad ? 'text-rose-400' : 'text-emerald-300'}`}>{fmt(r.buy, 3)}%</span>
+            <span className={`text-right font-bold ${sellBad ? 'text-rose-400' : 'text-emerald-300'}`}>{fmt(r.sell, 3)}%</span>
           </div>
         )
       })}
@@ -258,27 +256,78 @@ function SlippageTable({ a }: { a: OrderBookAnalytics }) {
 }
 
 // ── Whale orders ──────────────────────────────────────────────────────────────
-function WhaleOrders({ a }: { a: OrderBookAnalytics }) {
+function WhaleOrders({ a, outcomeName }: { a: OrderBookAnalytics; outcomeName?: string }) {
   if (!a.whaleOrders.length) {
     return (
-      <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-3">
-        <div className="text-[10px] uppercase tracking-widest text-slate-500 font-medium mb-2">🐋 Whale Orders</div>
-        <div className="text-[11px] text-slate-500 italic">No significant whale orders detected</div>
+      <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
+        <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-2">🐋 Whale Orders</div>
+        <div className="text-sm text-slate-500 italic">No significant whale orders detected</div>
       </div>
     )
   }
   return (
-    <div className="rounded-xl border border-amber-400/10 bg-amber-400/3 p-3">
-      <div className="text-[10px] uppercase tracking-widest text-amber-400/70 font-medium mb-2">🐋 Whale Orders ({a.whaleOrders.length})</div>
-      <div className="space-y-1">
-        {a.whaleOrders.slice(0, 5).map((w, i) => (
-          <div key={i} className="flex items-center gap-2 text-[10px] font-mono">
-            <span className={`font-bold ${w.side === 'BUY' ? 'text-emerald-400' : 'text-rose-400'}`}>{w.side}</span>
-            <span className="text-white">{fmtNum(w.size, 0)} shares</span>
-            <span className="text-slate-400">@ {fmt(w.price, 4)}</span>
-            <span className="ml-auto text-amber-300 font-semibold">{fmt(w.zscore, 1)}σ</span>
-          </div>
-        ))}
+    <div className="rounded-xl border border-amber-400/15 bg-amber-400/4 p-4">
+      <div className="flex items-center gap-2 mb-3">
+        <span className="text-lg">🐋</span>
+        <span className="text-sm font-bold uppercase tracking-widest text-amber-300">Whale Orders</span>
+        <span className="text-xs px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 font-bold font-mono border border-amber-400/30">
+          {a.whaleOrders.length}
+        </span>
+        {outcomeName && (
+          <span className="ml-auto text-xs px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/25 font-semibold">
+            📍 {outcomeName}
+          </span>
+        )}
+      </div>
+      <div className="space-y-2">
+        {a.whaleOrders.slice(0, 6).map((w, i) => {
+          const isBuy = w.side === 'BUY'
+          const dollarVal = w.size * w.price
+          return (
+            <div
+              key={i}
+              className={`flex items-center gap-3 rounded-lg px-3 py-2.5 border font-mono ${
+                isBuy
+                  ? 'bg-emerald-500/10 border-emerald-500/25'
+                  : 'bg-rose-500/10 border-rose-500/25'
+              }`}
+            >
+              {/* Side badge + outcome label */}
+              <div className="shrink-0 flex flex-col items-start gap-1">
+                <span
+                  className={`inline-flex items-center gap-1 text-sm font-black px-2.5 py-0.5 rounded-md ${
+                    isBuy
+                      ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/40'
+                      : 'bg-rose-500/25 text-rose-300 border border-rose-400/40'
+                  }`}
+                >
+                  {isBuy ? '▲' : '▼'} {w.side}
+                </span>
+                {outcomeName && (
+                  <span className={`text-[10px] font-semibold tracking-wide ${
+                    isBuy ? 'text-emerald-400/70' : 'text-rose-400/70'
+                  }`}>
+                    on {outcomeName}
+                  </span>
+                )}
+              </div>
+              {/* Size */}
+              <div className="flex-1 min-w-0">
+                <div className={`text-sm font-bold ${isBuy ? 'text-emerald-200' : 'text-rose-200'}`}>
+                  {fmtNum(w.size, 0)} <span className="text-xs font-normal opacity-70">shares</span>
+                </div>
+                <div className="text-xs text-slate-400 mt-0.5">
+                  @ {fmt(w.price, 4)} · <span className="text-white font-semibold">{fmtUsd(dollarVal)}</span>
+                </div>
+              </div>
+              {/* Z-score */}
+              <div className="text-right shrink-0">
+                <div className="text-sm font-bold text-amber-300">{fmt(w.zscore, 1)}σ</div>
+                <div className="text-[10px] text-slate-500">z-score</div>
+              </div>
+            </div>
+          )
+        })}
       </div>
     </div>
   )
@@ -287,26 +336,26 @@ function WhaleOrders({ a }: { a: OrderBookAnalytics }) {
 // ── Support / Resistance ──────────────────────────────────────────────────────
 function SupportResistance({ a }: { a: OrderBookAnalytics }) {
   return (
-    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-3">
-      <div className="text-[10px] uppercase tracking-widest text-slate-500 font-medium mb-2">Support &amp; Resistance</div>
-      <div className="grid grid-cols-2 gap-2">
+    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
+      <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-3">Support &amp; Resistance</div>
+      <div className="grid grid-cols-2 gap-3">
         <div>
-          <div className="text-[10px] text-emerald-500 font-semibold mb-1">Support</div>
+          <div className="text-xs text-emerald-400 font-bold mb-2 uppercase tracking-wider">▲ Support</div>
           {a.supportLevels.length ? a.supportLevels.map((l, i) => (
-            <div key={i} className="flex justify-between text-[10px] font-mono py-0.5">
-              <span className="text-emerald-300">{fmt(l.price, 3)}</span>
-              <span className="text-slate-400">{fmtNum(l.size, 0)}</span>
+            <div key={i} className="flex justify-between text-xs font-mono py-1 border-b border-emerald-400/8">
+              <span className="text-emerald-300 font-semibold">{fmt(l.price, 3)}</span>
+              <span className="text-slate-300">{fmtNum(l.size, 0)}</span>
             </div>
-          )) : <div className="text-[10px] text-slate-600 italic">N/A</div>}
+          )) : <div className="text-xs text-slate-600 italic">N/A</div>}
         </div>
         <div>
-          <div className="text-[10px] text-rose-400 font-semibold mb-1">Resistance</div>
+          <div className="text-xs text-rose-400 font-bold mb-2 uppercase tracking-wider">▼ Resistance</div>
           {a.resistanceLevels.length ? a.resistanceLevels.map((l, i) => (
-            <div key={i} className="flex justify-between text-[10px] font-mono py-0.5">
-              <span className="text-rose-300">{fmt(l.price, 3)}</span>
-              <span className="text-slate-400">{fmtNum(l.size, 0)}</span>
+            <div key={i} className="flex justify-between text-xs font-mono py-1 border-b border-rose-400/8">
+              <span className="text-rose-300 font-semibold">{fmt(l.price, 3)}</span>
+              <span className="text-slate-300">{fmtNum(l.size, 0)}</span>
             </div>
-          )) : <div className="text-[10px] text-slate-600 italic">N/A</div>}
+          )) : <div className="text-xs text-slate-600 italic">N/A</div>}
         </div>
       </div>
     </div>
@@ -319,12 +368,26 @@ function AnalyticsPanel({
   bids,
   asks,
   outcomeName,
+  allTokens,
 }: {
   a: OrderBookAnalytics
   bids: { price: number; size: number }[]
   asks: { price: number; size: number }[]
   outcomeName: string
+  allTokens: { outcomeName: string; analytics: OrderBookAnalytics | null }[]
 }) {
+  // Aggregate whale orders across ALL outcomes so the user sees the complete picture
+  const combinedWhaleOrders = React.useMemo(() => {
+    const all: { side: string; size: number; price: number; zscore: number; outcomeName: string }[] = []
+    for (const token of allTokens) {
+      if (!token.analytics) continue
+      for (const w of token.analytics.whaleOrders) {
+        all.push({ ...w, outcomeName: token.outcomeName })
+      }
+    }
+    // Sort by z-score descending so biggest whales come first
+    return all.sort((a, b) => b.zscore - a.zscore)
+  }, [allTokens])
   return (
     <div className="space-y-4">
       {/* Header row */}
@@ -433,10 +496,14 @@ function AnalyticsPanel({
         />
       </div>
 
-      {/* Whale activity */}
+      {/* Whale activity — combined view across ALL outcomes */}
       <SectionTitle icon="🐋">Whale Activity</SectionTitle>
       <div className="grid sm:grid-cols-2 gap-3">
-        <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-3 space-y-2">
+        {/* Score bars for the currently selected token */}
+        <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-3 space-y-3">
+          <div className="text-xs text-slate-400 font-bold uppercase tracking-widest mb-1">
+            Scores — <span className="text-sky-300">{outcomeName}</span>
+          </div>
           <ScoreBar
             label="Whale Score"
             score={a.whaleActivity}
@@ -446,7 +513,81 @@ function AnalyticsPanel({
           <ScoreBar label="Market Maker" score={a.marketMakerScore} color="#818cf8" />
           <ScoreBar label="Liquidity Score" score={a.liquidityScore} color={a.liquidityScore > 60 ? '#34d399' : a.liquidityScore > 30 ? '#fbbf24' : '#f87171'} />
         </div>
-        <WhaleOrders a={a} />
+
+        {/* Combined whale orders across ALL outcomes */}
+        <div className={`rounded-xl border p-4 ${
+          combinedWhaleOrders.length > 0
+            ? 'border-amber-400/15 bg-amber-400/4'
+            : 'border-white/7 bg-linear-to-br from-white/4 to-transparent'
+        }`}>
+          <div className="flex items-center gap-2 mb-3">
+            <span className="text-lg">🐋</span>
+            <span className="text-sm font-bold uppercase tracking-widest text-amber-300">All Whale Orders</span>
+            <span className="text-xs px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 font-bold font-mono border border-amber-400/30">
+              {combinedWhaleOrders.length}
+            </span>
+            <span className="ml-auto text-[10px] text-slate-500 font-medium">across all outcomes</span>
+          </div>
+
+          {combinedWhaleOrders.length === 0 ? (
+            <div className="text-sm text-slate-500 italic">No significant whale orders detected</div>
+          ) : (
+            <div className="space-y-2">
+              {combinedWhaleOrders.slice(0, 8).map((w, i) => {
+                const isBuy = w.side === 'BUY'
+                const dollarVal = w.size * w.price
+                return (
+                  <div
+                    key={i}
+                    className={`flex items-center gap-3 rounded-xl px-3 py-3 border ${
+                      isBuy
+                        ? 'bg-emerald-500/10 border-emerald-500/25'
+                        : 'bg-rose-500/10 border-rose-500/25'
+                    }`}
+                  >
+                    {/* LEFT: Side + Outcome — the core "which side" answer */}
+                    <div className="shrink-0 min-w-22.5">
+                      <div className={`inline-flex items-center gap-1.5 text-sm font-black px-2.5 py-1 rounded-lg ${
+                        isBuy
+                          ? 'bg-emerald-500/30 text-emerald-200 border border-emerald-400/50'
+                          : 'bg-rose-500/30 text-rose-200 border border-rose-400/50'
+                      }`}>
+                        {isBuy ? '▲' : '▼'} {w.side}
+                      </div>
+                      {/* Outcome pill — THIS is the answer to "which side" */}
+                      <div className={`mt-1.5 text-xs font-bold px-2 py-0.5 rounded-md w-fit ${
+                        isBuy
+                          ? 'bg-emerald-900/50 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-rose-900/50 text-rose-300 border border-rose-500/30'
+                      }`}>
+                        {w.outcomeName}
+                      </div>
+                    </div>
+
+                    {/* CENTER: Size + Price */}
+                    <div className="flex-1 min-w-0">
+                      <div className={`text-sm font-bold font-mono ${
+                        isBuy ? 'text-emerald-200' : 'text-rose-200'
+                      }`}>
+                        {fmtNum(w.size, 0)}
+                        <span className="text-xs font-normal opacity-60 ml-1">shares</span>
+                      </div>
+                      <div className="text-xs text-slate-400 mt-0.5 font-mono">
+                        @ {fmt(w.price, 4)} · <span className="text-white font-semibold">{fmtUsd(dollarVal)}</span>
+                      </div>
+                    </div>
+
+                    {/* RIGHT: Z-score */}
+                    <div className="text-right shrink-0">
+                      <div className="text-sm font-bold text-amber-300 font-mono">{fmt(w.zscore, 1)}σ</div>
+                      <div className="text-[10px] text-slate-500">z-score</div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Patterns */}
@@ -663,7 +804,7 @@ function TopHoldersPanel({
                 <button
                   key={`${g.outcome}-${i}`}
                   onClick={() => setActiveTab(i)}
-                  className={`text-[11px] px-3 py-1 rounded-lg border font-semibold transition ${
+                  className={`text-sm px-4 py-1.5 rounded-lg border font-bold transition ${
                     activeTab === i
                       ? g.outcome.toLowerCase() === 'yes'
                         ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
@@ -674,7 +815,7 @@ function TopHoldersPanel({
                   }`}
                 >
                   {g.outcome}
-                  <span className="ml-1 opacity-60 font-mono text-[9px]">({g.holders.length})</span>
+                  <span className="ml-1.5 opacity-60 font-mono text-xs">({g.holders.length})</span>
                 </button>
               ))}
             </div>
@@ -684,44 +825,45 @@ function TopHoldersPanel({
           {loading && !data && (
             <div className="space-y-2 animate-pulse">
               {[1, 2, 3, 4, 5].map(i => (
-                <div key={i} className="h-9 rounded-lg bg-white/4" />
+                <div key={i} className="h-12 rounded-lg bg-white/4" />
               ))}
             </div>
           )}
 
           {error && !loading && (
-            <div className="text-xs text-slate-500 italic py-2">
+            <div className="text-sm text-slate-500 italic py-2">
               ⚠️ Could not load holders: {error}
             </div>
           )}
 
           {!loading && currentGroup && currentGroup.holders.length === 0 && (
-            <div className="text-xs text-slate-500 italic py-2">No holders found for this outcome.</div>
+            <div className="text-sm text-slate-500 italic py-2">No holders found for this outcome.</div>
           )}
 
           {currentGroup && allHolders.length > 0 && (
             <div>
               {/* Column headers */}
               <div
-                className="grid gap-2 mb-2 px-1"
-                style={{ gridTemplateColumns: '2rem 1fr 6rem 6rem 7rem 6rem 7rem' }}
+                className="grid gap-2 mb-2 px-2"
+                style={{ gridTemplateColumns: '2.5rem 1fr 6.5rem 6.5rem 7.5rem 6rem 6rem 5.5rem' }}
               >
-                <span className="text-[9px] uppercase tracking-wider text-slate-600">#</span>
-                <span className="text-[9px] uppercase tracking-wider text-slate-600">User</span>
-                <span className="text-[9px] uppercase tracking-wider text-slate-600 text-right">Shares</span>
-                <span className="text-[9px] uppercase tracking-wider text-slate-600 text-right">Avg Price</span>
-                <span className="text-[9px] uppercase tracking-wider text-slate-600 text-right">Profit / Loss</span>
-                <span className="text-[9px] uppercase tracking-wider text-violet-400/70 text-right">Predictions</span>
-                <span className="text-[9px] uppercase tracking-wider text-violet-400/70 text-right">Joined</span>
+                <span className="text-xs uppercase tracking-wider text-slate-500 font-bold">#</span>
+                <span className="text-xs uppercase tracking-wider text-slate-500 font-bold">User</span>
+                <span className="text-xs uppercase tracking-wider text-slate-500 font-bold text-right">Shares</span>
+                <span className="text-xs uppercase tracking-wider text-slate-500 font-bold text-right">Avg Price</span>
+                <span className="text-xs uppercase tracking-wider text-slate-500 font-bold text-right">Profit / Loss</span>
+                <span className="text-xs uppercase tracking-wider text-emerald-400/80 font-bold text-right">Win Rate</span>
+                <span className="text-xs uppercase tracking-wider text-violet-400/80 font-bold text-right">Predictions</span>
+                <span className="text-xs uppercase tracking-wider text-violet-400/80 font-bold text-right">Joined</span>
               </div>
 
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 {pageHolders.map((holder, i) => {
                   const globalIdx = page * HOLDERS_PER_PAGE + i
                   return (
                     <div
                       key={holder.proxyWallet}
-                      className={`grid gap-2 items-center px-2 py-2 rounded-lg transition ${
+                      className={`grid gap-2 items-center px-2 py-2.5 rounded-lg transition ${
                         globalIdx === 0
                           ? 'bg-amber-400/8 border border-amber-400/15'
                           : globalIdx === 1
@@ -730,11 +872,11 @@ function TopHoldersPanel({
                           ? 'bg-white/3 border border-white/5'
                           : 'bg-white/2 border border-white/3 hover:bg-white/4'
                       }`}
-                      style={{ gridTemplateColumns: '2rem 1fr 6rem 6rem 7rem 6rem 7rem' }}
+                      style={{ gridTemplateColumns: '2.5rem 1fr 6.5rem 6.5rem 7.5rem 6rem 6rem 5.5rem' }}
                     >
                       {/* Rank */}
-                      <span className={`text-[11px] font-black font-mono text-center ${
-                        globalIdx === 0 ? 'text-amber-300' : globalIdx === 1 ? 'text-slate-300' : globalIdx === 2 ? 'text-amber-700' : 'text-slate-600'
+                      <span className={`text-sm font-black font-mono text-center ${
+                        globalIdx === 0 ? 'text-amber-300' : globalIdx === 1 ? 'text-slate-300' : globalIdx === 2 ? 'text-amber-700' : 'text-slate-500'
                       }`}>
                         {globalIdx === 0 ? '🥇' : globalIdx === 1 ? '🥈' : globalIdx === 2 ? '🥉' : `#${globalIdx + 1}`}
                       </span>
@@ -750,7 +892,7 @@ function TopHoldersPanel({
                           />
                         ) : (
                           <div className="w-6 h-6 rounded-full shrink-0 bg-linear-to-br from-violet-500/40 to-sky-500/40 flex items-center justify-center">
-                            <span className="text-[9px] font-bold text-white">
+                            <span className="text-[14px] font-bold text-white">
                               {(holder.username || holder.proxyWallet).slice(0, 1).toUpperCase()}
                             </span>
                           </div>
@@ -791,37 +933,61 @@ function TopHoldersPanel({
 
                       {/* Shares */}
                       <div className="text-right">
-                        <div className="text-[12px] font-bold font-mono text-sky-300">
+                        <div className="text-[14px] font-bold font-mono text-sky-300">
                           {fmtShares(holder.shares)}
                         </div>
-                        <div className="text-[9px] text-slate-600">shares</div>
+                        <div className="text-[14px] text-slate-600">shares</div>
                       </div>
 
                       {/* Avg buy price */}
                       <div className="text-right">
-                        <div className="text-[12px] font-bold font-mono text-white">
+                        <div className="text-[14px] font-bold font-mono text-white">
                           {fmtPrice(holder.avgBuyPrice)}
                         </div>
-                        <div className="text-[9px] text-slate-600">
+                        <div className="text-[14px] text-slate-600">
                           {holder.tradeCount > 0 ? `${holder.tradeCount} trade${holder.tradeCount !== 1 ? 's' : ''}` : 'no trades'}
                         </div>
                       </div>
 
                       {/* Unrealized PnL */}
                       <div className="text-right">
-                        <div className={`text-[12px] font-bold font-mono ${pnlColor(holder.unrealizedPnl)}`}>
+                        <div className={`text-[14px] font-bold font-mono ${pnlColor(holder.unrealizedPnl)}`}>
                           {holder.avgBuyPrice > 0 ? fmtPnl(holder.unrealizedPnl) : '—'}
                         </div>
                         {holder.avgBuyPrice > 0 && (
-                          <div className={`text-[9px] ${pnlColor(holder.unrealizedPnl)}`}>
+                          <div className={`text-[14px] ${pnlColor(holder.unrealizedPnl)}`}>
                             @ {fmtPrice(currentGroup.currentPrice)} now
                           </div>
                         )}
                       </div>
 
+                      {/* Win Rate */}
+                      <div className="text-right">
+                        {holder.winRate >= 0 ? (
+                          <>
+                            <div
+                              className={`text-[14px] font-bold font-mono ${
+                                holder.winRate >= 0.5
+                                  ? 'text-emerald-400'
+                                  : holder.winRate >= 0.3
+                                  ? 'text-amber-300'
+                                  : 'text-rose-400'
+                              }`}
+                            >
+                              {(holder.winRate * 100).toFixed(0)}%
+                            </div>
+                            <div className="text-[9px] text-slate-600">
+                              {holder.redeemCount}W / {holder.totalPredictions}T
+                            </div>
+                          </>
+                        ) : (
+                          <div className="text-[12px] font-bold font-mono text-slate-600">—</div>
+                        )}
+                      </div>
+
                       {/* Total Predictions */}
                       <div className="text-right">
-                        <div className="text-[12px] font-bold font-mono text-violet-300">
+                        <div className="text-[14px] font-bold font-mono text-violet-300">
                           {fmtPredictions(holder.totalPredictions)}
                         </div>
                         <div className="text-[9px] text-slate-600">markets</div>
@@ -830,7 +996,7 @@ function TopHoldersPanel({
                       {/* Joined Date */}
                       <div className="text-right">
                         <div
-                          className="text-[12px] font-bold font-mono text-slate-300"
+                          className="text-[14px] font-bold font-mono text-slate-300"
                           title={
                             holder.joinedDate > 0
                               ? `First on-chain activity: ${new Date(holder.joinedDate).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}`
@@ -894,6 +1060,109 @@ function TopHoldersPanel({
 }
 
 
+// ── Collapsible Markets Panel ─────────────────────────────────────────────────
+function MarketsPanel({
+  markets,
+  selectedMarket,
+  setSelectedMarket,
+  currentMarket,
+  selectedToken,
+  setSelectedToken,
+}: {
+  markets: LiveMarketData[]
+  selectedMarket: number
+  setSelectedMarket: (i: number) => void
+  currentMarket: LiveMarketData | undefined
+  selectedToken: number
+  setSelectedToken: (i: number) => void
+}) {
+  const [expanded, setExpanded] = React.useState(true)
+
+  return (
+    <div className="rounded-xl border border-white/8 bg-white/2 overflow-hidden">
+      {/* Clickable header — toggles visibility like TopHolders */}
+      <div
+        role="button"
+        tabIndex={0}
+        className="w-full flex items-center gap-3 px-4 py-3 hover:bg-white/3 transition border-b border-white/6 bg-white/2 cursor-pointer"
+        onClick={() => setExpanded(p => !p)}
+        onKeyDown={e => e.key === 'Enter' && setExpanded(p => !p)}
+      >
+        <span className="text-base">📋</span>
+        <span className="text-sm font-bold uppercase tracking-widest text-slate-300">Markets</span>
+        <span className="text-xs px-2 py-0.5 rounded-full bg-white/8 text-slate-400 font-mono">{markets.length}</span>
+        {/* Show selected market name in header when collapsed */}
+        {!expanded && currentMarket && (
+          <span className="ml-2 text-xs text-sky-300 font-medium truncate max-w-xs">
+            → {currentMarket.title}
+          </span>
+        )}
+        <div className="ml-auto flex items-center gap-3">
+          {/* Outcome switcher always visible in header */}
+          {currentMarket && currentMarket.tokens.length > 1 && (
+            <div className="flex items-center gap-1.5" onClick={e => e.stopPropagation()}>
+              <span className="text-xs text-slate-500 font-medium uppercase tracking-wider mr-1">Outcome:</span>
+              {currentMarket.tokens.map((token, i) => (
+                <button
+                  key={token.tokenId}
+                  id={`token-tab-${i}`}
+                  onClick={e => { e.stopPropagation(); setSelectedToken(i) }}
+                  className={`text-sm px-3 py-0.5 rounded-lg border transition font-semibold ${
+                    selectedToken === i
+                      ? token.outcomeName.toLowerCase() === 'yes'
+                        ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                        : token.outcomeName.toLowerCase() === 'no'
+                        ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
+                        : 'border-violet-500/50 bg-violet-500/10 text-violet-300'
+                      : 'border-white/7 bg-white/3 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {token.outcomeName}
+                  {token.hasLiveBook ? ' 🟢' : ' 🔴'}
+                </button>
+              ))}
+            </div>
+          )}
+          <span className="text-slate-500 text-xs">{expanded ? '▲' : '▼'}</span>
+        </div>
+      </div>
+
+      {/* Collapsible market rows */}
+      {expanded && (
+        <div className="divide-y divide-white/4">
+          {markets.map((market, i) => (
+            <button
+              key={market.marketId}
+              id={`market-tab-${i}`}
+              onClick={() => setSelectedMarket(i)}
+              className={`w-full flex items-center gap-3 px-4 py-3 text-left transition group ${
+                selectedMarket === i ? 'bg-sky-500/10' : 'hover:bg-white/3'
+              }`}
+              title={market.title}
+            >
+              <span className={`shrink-0 w-2 h-2 rounded-full mt-0.5 ${
+                selectedMarket === i ? 'bg-sky-400' : 'bg-white/15 group-hover:bg-white/30'
+              }`} />
+              <span className={`flex-1 text-sm font-medium leading-snug ${
+                selectedMarket === i ? 'text-sky-200' : 'text-slate-300 group-hover:text-white'
+              }`}>
+                {market.title}
+              </span>
+              <span className={`shrink-0 text-xs px-2 py-0.5 rounded-full font-semibold border ${
+                !market.active || market.closed
+                  ? 'text-slate-500 border-slate-500/30 bg-slate-500/10'
+                  : 'text-emerald-400 border-emerald-400/30 bg-emerald-400/10'
+              }`}>
+                {!market.active || market.closed ? '🔒 Closed' : '● Active'}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ── Search bar ────────────────────────────────────────────────────────────────
 interface SearchBarProps {
   value: string
@@ -913,7 +1182,7 @@ function SearchBar({ value, onChange, onSearch, loading }: SearchBarProps) {
           id="orderbook-search"
           type="text"
           className="w-full rounded-xl border border-white/10 bg-white/5 pl-9 pr-4 py-3 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-sky-500/50 focus:bg-white/[0.07] transition"
-          placeholder="Search event, e.g. 'bitcoin', 'US election' or paste polymarket.com/event/... URL"
+          placeholder="Search event by pasting polymarket.com/event/... URL"
           value={value}
           onChange={e => onChange(e.target.value)}
           onKeyDown={handleKey}
@@ -960,7 +1229,7 @@ function RefreshRing({ interval, timeLeft }: { interval: number; timeLeft: numbe
 // ── Main Dashboard ─────────────────────────────────────────────────────────────
 
 const REFRESH_INTERVAL = 1 // second — main CLOB refresh (orderbook/analytics only)
-const QUICK_SEARCHES = ['Bitcoin', 'Trump', 'NBA Finals', 'US Election', 'Ethereum', 'World Cup', 'AI', 'Fed Rate']
+// const QUICK_SEARCHES = ['Bitcoin', 'US Election', 'Ethereum', 'World Cup', 'AI', 'Fed Rate']
 
 export function OrderbookDashboard() {
   const [query, setQuery] = useState('')
@@ -1080,28 +1349,27 @@ export function OrderbookDashboard() {
 
       <div className="relative  mx-auto px-4 py-8 space-y-6">
         {/* Header */}
-        <div className="flex items-center justify-start gap-4 ">
-          <div>
+        <div className="flex items-center gap-4 w-full">
+          <div className='w-full'>
             <div className="flex items-center justify-between gap-2 mb-1">
-              <h1 className="text-xl font-black tracking-tight bg-linear-to-r from-sky-300 via-blue-300 to-violet-300 bg-clip-text text-transparent">
-                📡 Real-Time Orderbook Analytics
+             <div className='flex items-center gap-4'>
+               <h1 className="text-[2.5vw]">
+                📡<span className='text-[2.5vw] font-black tracking-tight bg-linear-to-r from-sky-300 via-blue-300 to-violet-300 bg-clip-text text-transparent'>Real-Time Orderbook Analytics</span>
               </h1>
-              <button onClick={()=>window.location.href=`${window.location.origin}`} className='inline-flex rounded-full border border-red-400/20 bg-red-400/10 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.28em] text-red-300 cursor-pointer'>Main Page</button>
-            </div>
-            <p className="text-sm text-slate-500">
-              Bid/ask imbalance, whale detection, spoofing patterns &amp; 15+ live metrics for any Polymarket event
-            </p>
-          </div>
-          <div className="flex items-center gap-3 shrink-0">
-            {isLive && (
-              <>
-                <RefreshRing interval={REFRESH_INTERVAL} timeLeft={timeLeft} />
-                <div className="flex items-center gap-1.5">
-                  <LiveDot active />
-                  <span className="text-[10px] uppercase tracking-widest text-emerald-400 font-semibold">LIVE</span>
+                <div className="flex mt-2.5 items-center gap-3 shrink-0">
+                {isLive && (
+                  <>
+                    <RefreshRing interval={REFRESH_INTERVAL} timeLeft={timeLeft} />
+                    <div className="flex items-center gap-1.5">
+                      <LiveDot active />
+                      <span className="text-[1vw] uppercase tracking-widest text-emerald-400 font-semibold">LIVE</span>
+                    </div>
+                  </>
+                )}
                 </div>
-              </>
-            )}
+             </div>
+              <button onClick={()=>window.location.href=`${window.location.origin}`} className='inline-flex rounded-full border border-red-400/20 bg-red-400/10 px-3 py-1 text-[1vw] font-semibold uppercase tracking-[0.28em] text-red-300 cursor-pointer'>Main Page</button>
+            </div>
           </div>
         </div>
 
@@ -1110,19 +1378,19 @@ export function OrderbookDashboard() {
           <SearchBar value={query} onChange={setQuery} onSearch={handleSearch} loading={loading} />
 
           {/* Quick search chips */}
-          <div className="flex flex-wrap gap-2">
-            <span className="text-[10px] text-slate-600 self-center font-medium uppercase tracking-wider">Quick:</span>
+          {/* <div className="flex flex-wrap gap-2">
+            <span className="text-[15px] text-slate-600 self-center font-medium uppercase tracking-wider">Quick:</span>
             {QUICK_SEARCHES.map(q => (
               <button
                 key={q}
                 id={`quick-search-${q.toLowerCase().replace(/\s+/g, '-')}`}
                 onClick={() => handleQuickSearch(q)}
-                className="text-[11px] px-3 py-1 rounded-full border border-white/8 bg-white/4 text-slate-300 hover:bg-white/8 hover:border-sky-500/30 hover:text-sky-300 transition"
+                className="text-[14px] px-3 py-1 rounded-full border border-white/8 bg-white/4 text-slate-300 hover:bg-white/8 hover:border-sky-500/30 hover:text-sky-300 transition"
               >
                 {q}
               </button>
             ))}
-          </div>
+          </div> */}
 
           {/* Recent searches */}
           {recentSearches.length > 0 && (
@@ -1146,7 +1414,7 @@ export function OrderbookDashboard() {
           <div className="rounded-xl border border-rose-400/20 bg-rose-400/5 px-4 py-3">
             <div className="text-sm text-rose-300 font-semibold">❌ {error}</div>
             <div className="text-xs text-slate-500 mt-1">
-              Try searching for: "Bitcoin", "Trump", "NBA", "US election" or paste a full polymarket.com/event/... URL
+              Try searching for: "Bitcoin", "NBA", "US election" or paste a full polymarket.com/event/... URL
             </div>
           </div>
         )}
@@ -1242,48 +1510,16 @@ export function OrderbookDashboard() {
               )}
             </div>
 
-            {/* Market selector tabs */}
+            {/* Market selector — collapsible structured list */}
             {data.markets.length > 0 && (
-              <div className="flex gap-2 flex-wrap">
-                {data.markets.map((market, i) => (
-                  <button
-                    key={market.marketId}
-                    id={`market-tab-${i}`}
-                    onClick={() => { setSelectedMarket(i); setSelectedToken(0) }}
-                    className={`text-xs px-3 py-1.5 rounded-lg border transition font-medium truncate max-w-50 ${
-                      selectedMarket === i
-                        ? 'border-sky-500/50 bg-sky-500/10 text-sky-300'
-                        : 'border-white/7 bg-white/3 text-slate-400 hover:text-white hover:border-white/15'
-                    }`}
-                    title={market.title}
-                  >
-                    {market.title.length > 40 ? market.title.slice(0, 38) + '…' : market.title}
-                    {!market.active || market.closed ? ' 🔒' : ' ✓'}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {/* Token outcome tabs */}
-            {currentMarket && currentMarket.tokens.length > 1 && (
-              <div className="flex gap-2 flex-wrap">
-                <span className="text-[10px] text-slate-600 self-center uppercase tracking-wider font-medium">Outcome:</span>
-                {currentMarket.tokens.map((token, i) => (
-                  <button
-                    key={token.tokenId}
-                    id={`token-tab-${i}`}
-                    onClick={() => setSelectedToken(i)}
-                    className={`text-xs px-3 py-1 rounded-lg border transition font-medium ${
-                      selectedToken === i
-                        ? 'border-violet-500/50 bg-violet-500/10 text-violet-300'
-                        : 'border-white/7 bg-white/3 text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {token.outcomeName}
-                    {token.hasLiveBook ? ' 🟢' : ' 🔴'}
-                  </button>
-                ))}
-              </div>
+              <MarketsPanel
+                markets={data.markets}
+                selectedMarket={selectedMarket}
+                setSelectedMarket={(i) => { setSelectedMarket(i); setSelectedToken(0) }}
+                currentMarket={currentMarket}
+                selectedToken={selectedToken}
+                setSelectedToken={setSelectedToken}
+              />
             )}
 
             {/* Top Holders — shown for every market with a valid conditionId.
@@ -1307,6 +1543,7 @@ export function OrderbookDashboard() {
                     bids={bookSnapshot?.bids ?? []}
                     asks={bookSnapshot?.asks ?? []}
                     outcomeName={currentToken?.outcomeName ?? ''}
+                    allTokens={(currentMarket.tokens ?? []).map(t => ({ outcomeName: t.outcomeName, analytics: t.analytics }))}
                   />
                 ) : (
                   <EmptyAnalytics />
@@ -1323,12 +1560,11 @@ export function OrderbookDashboard() {
             <div>
               <div className="text-xl font-bold text-white mb-2">Search Any Market</div>
               <div className="text-sm text-slate-500 max-w-md mx-auto">
-                Enter a topic like <span className="text-sky-400">"Bitcoin"</span>, <span className="text-sky-400">"US Election"</span>,{' '}
-                <span className="text-sky-400">"NBA Finals"</span> — or paste a full Polymarket URL to get real-time L2/L3 orderbook analytics
+                Enter a topic like <span className="text-sky-400">"Bitcoin"</span>... or paste a full Polymarket URL to get real-time L2/L3 orderbook analytics
               </div>
             </div>
             <div className="flex flex-wrap justify-center gap-2">
-              {['Bitcoin price', 'Trump 2024', 'NBA Championship', 'Federal Reserve', 'AI regulation'].map(q => (
+              {['Bitcoin price', 'AI regulation'].map(q => (
                 <button
                   key={q}
                   onClick={() => handleQuickSearch(q)}

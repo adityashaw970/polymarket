@@ -80,7 +80,9 @@ export default async function handler(
       : timePeriodLower === '30d' || timePeriodLower === 'month' ? 30 * 86_400_000
       : timePeriodLower === '90d' ? 90 * 86_400_000
       : null
-    const startTs = periodMs ? Math.floor((Date.now() - periodMs) / 1000) : undefined
+    // Round current time to nearest 5 minutes to ensure stable cache keys and API params
+    const normalizedNow = Math.floor(Date.now() / 300000) * 300000
+    const startTs = periodMs ? Math.floor((normalizedNow - periodMs) / 1000) : undefined
 
     // Fetch 2 pages (100 users) — ample for a useful leaderboard without excessive API calls
     const FETCH_USERS = 100
@@ -108,6 +110,12 @@ export default async function handler(
     const smartMoneyTraders = await batchMap(
       leaderboardResult,
       async (user) => {
+        const traderCacheKey = `trader-processed:${user.proxyWallet}:${startTs ?? 'all'}`
+        const cachedTrader = cache.get<SmartMoneyTrader>(traderCacheKey)
+        if (cachedTrader) {
+          return cachedTrader
+        }
+
         // Use cached profile if available — no blocking profile fetch per user
         const profileCacheKey = CacheKeys.profile(user.proxyWallet)
         let cachedProfile = cache.get<UserProfile>(profileCacheKey)
@@ -194,7 +202,7 @@ export default async function handler(
           profileImage: profile?.profileImage || user.profileImage,
         }
 
-        return {
+        const resultTrader: SmartMoneyTrader = {
           ...trader,
           smartMoneyScore: {
             ...trader.smartMoneyScore,
@@ -204,6 +212,8 @@ export default async function handler(
               `${joinedDaysAgo} days since first activity`,
           },
         }
+        cache.set(traderCacheKey, resultTrader, 5 * 60 * 1000)
+        return resultTrader
       },
       8 // Reduced to 8 concurrent workers to avoid thundering herd rate limits
     )

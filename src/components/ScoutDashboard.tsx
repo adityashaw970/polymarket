@@ -7,6 +7,7 @@ import { SmartMoneyLeaderboard } from './SmartMoneyLeaderboard'
 import { TraderCard } from './TraderCard'
 import { OrderBookPanel } from './OrderBookPanel'
 import { EventHolders } from './EventHolders'
+import { NewJoinersScout } from './NewJoinersScout'
 import {
   APIResponse,
   EventAnalysisResponse,
@@ -210,7 +211,6 @@ export function ScoutDashboard() {
       ? traders.reduce((sum, trader) => sum + trader.smartMoneyScore.totalScore, 0) / traders.length
       : 0
 
-  const lowPredictionWhales = traders.filter((trader) => trader.predictionsCount <= maxPredictions).slice(0, 6)
   const recentJoiners = traders
     .slice()
     .sort((a, b) => a.joinedDaysAgo - b.joinedDaysAgo)
@@ -363,14 +363,7 @@ export function ScoutDashboard() {
       </div>
 
       <section className="grid gap-4 lg:grid-cols-2">
-        <div className="rounded-4xl border border-white/10 bg-white/5 p-5 shadow-2xl shadow-slate-950/20 backdrop-blur">
-          <div className="text-xs uppercase tracking-[0.24em] text-slate-400">Low prediction whales</div>
-          <div className="mt-4 grid gap-3 sm:grid-cols-2">
-            {lowPredictionWhales.map((trader) => (
-              <TraderCard key={trader.proxyWallet} trader={trader} onClick={(nextTrader) => setSelectedWallet(nextTrader.proxyWallet)} />
-            ))}
-          </div>
-        </div>
+        <NewJoinersScout onTraderClick={(wallet) => setSelectedWallet(wallet)} />
 
         <div className="rounded-4xl border border-white/10 bg-white/5 p-5 shadow-2xl shadow-slate-950/20 backdrop-blur">
           <div className="flex items-center justify-between flex-wrap gap-2">
@@ -380,7 +373,7 @@ export function ScoutDashboard() {
               <input
                 type="number"
                 min={1}
-                max={50}
+                max={500}
                 value={recentLimit}
                 onChange={(e) => setRecentLimit(Math.max(1, parseInt(e.target.value) || 1))}
                 className="w-12 rounded-lg border border-white/10 bg-slate-950/60 px-1.5 py-0.5 text-center text-xs font-semibold text-white outline-none focus:border-sky-400"

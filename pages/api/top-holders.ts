@@ -21,6 +21,10 @@ export interface TopHolder {
   profileUrl: string
   totalPredictions: number
   joinedDate: number
+  /** Number of markets where the user redeemed (won) */
+  redeemCount: number
+  /** Win rate = redeemCount / totalPredictions (0–1), or -1 if unknown */
+  winRate: number
 }
 
 export interface OutcomeGroup {
@@ -64,7 +68,7 @@ const POLY_LAUNCH_MS = new Date('2020-10-01').getTime()
 async function fetchUserLiveData(
   proxyWallet: string,
   conditionId: string,
-  tokenId: string,          // ← ADD THIS PARAMETER
+  tokenId: string,
 ): Promise<{
   totalPredictions: number
   joinedDate: number
@@ -72,6 +76,8 @@ async function fetchUserLiveData(
   totalCost: number
   unrealizedPnl: number
   tradeCount: number
+  redeemCount: number
+  winRate: number
 }> {
   const defaultResult = {
     totalPredictions: 0,
@@ -80,15 +86,18 @@ async function fetchUserLiveData(
     totalCost: 0,
     unrealizedPnl: 0,
     tradeCount: 0,
+    redeemCount: 0,
+    winRate: -1,
   }
 
   try {
-    const [tradedCountResult, marketPositionResult, earliestActivityResult, marketTradesResult] =
+    const [tradedCountResult, marketPositionResult, earliestActivityResult, marketTradesResult, redeemActivityResult] =
       await Promise.allSettled([
         fetchTradedCount(proxyWallet),
         polymarketAPI.getPositions({ user: proxyWallet, market: conditionId, limit: 10 }),
         fetchEarliestActivityTimestamp(proxyWallet),
         polymarketAPI.getTrades({ user: proxyWallet, market: conditionId, side: 'BUY', limit: 500, sortBy: 'timestamp', sortDirection: 'desc' }),
+        fetchRedeemCount(proxyWallet),
       ])
 
     const totalPredictions =
@@ -127,9 +136,52 @@ async function fetchUserLiveData(
       joinedDate = earliestActivityResult.value
     }
 
-    return { totalPredictions, joinedDate, avgBuyPrice, totalCost, unrealizedPnl, tradeCount }
+    const redeemCount =
+      redeemActivityResult.status === 'fulfilled' ? redeemActivityResult.value : 0
+
+    // Win rate: redeems / totalPredictions. -1 means insufficient data.
+    const winRate = totalPredictions > 0 ? Math.min(1, redeemCount / totalPredictions) : -1
+
+    return { totalPredictions, joinedDate, avgBuyPrice, totalCost, unrealizedPnl, tradeCount, redeemCount, winRate }
   } catch {
     return defaultResult
+  }
+}
+
+/**
+ * Fetch the number of markets the user has successfully redeemed (won) from.
+ * We hit the /activity endpoint filtered by type=REDEEM and count distinct conditionIds.
+ */
+async function fetchRedeemCount(proxyWallet: string): Promise<number> {
+  try {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 6_000)
+    try {
+      const url =
+        `https://data-api.polymarket.com/activity` +
+        `?user=${encodeURIComponent(proxyWallet)}` +
+        `&type=REDEEM` +
+        `&limit=500` +
+        `&sortBy=TIMESTAMP&sortDirection=DESC`
+      const payload = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'PolymarketTracker/1.0' },
+        signal: controller.signal,
+      }).then(r => r.json()) as unknown
+
+      if (!Array.isArray(payload)) return 0
+
+      // Count distinct conditionIds that were redeemed (each unique market = one win)
+      const distinctMarkets = new Set<string>()
+      for (const item of payload as Record<string, unknown>[]) {
+        const cid = typeof item.conditionId === 'string' ? item.conditionId : ''
+        if (cid) distinctMarkets.add(cid)
+      }
+      return distinctMarkets.size
+    } finally {
+      clearTimeout(timer)
+    }
+  } catch {
+    return 0
   }
 }
 
@@ -327,6 +379,8 @@ async function fetchOutcomeHolders(
           profileUrl: `https://polymarket.com/profile/${raw.proxyWallet}`,
           totalPredictions: liveData.totalPredictions,
           joinedDate: liveData.joinedDate,
+          redeemCount: liveData.redeemCount,
+          winRate: liveData.winRate,
         }
         return { status: 'fulfilled' as const, value: holder }
       } catch (err) {
@@ -356,6 +410,8 @@ async function fetchOutcomeHolders(
       profileUrl: `https://polymarket.com/profile/${raw.proxyWallet}`,
       totalPredictions: 0,
       joinedDate: 0,
+      redeemCount: 0,
+      winRate: -1,
     }
   })
 
@@ -391,7 +447,7 @@ export default async function handler(
   const tokenIds = tokenIdsParam ? tokenIdsParam.split(',').map(s => s.trim()).filter(Boolean) : []
   const outcomes = outcomesParam ? outcomesParam.split(',').map(s => s.trim()).filter(Boolean) : []
 
-  const cacheKey = `top-holders-v5:${conditionId}:${tokenIds.join('+')}:${limitParam}`
+  const cacheKey = `top-holders-v6:${conditionId}:${tokenIds.join('+')}:${limitParam}`
   const cached = cache.get<TopHoldersResponse>(cacheKey)
   if (cached) {
     return res.status(200).json(createSuccessResponse(cached))
