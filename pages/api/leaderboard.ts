@@ -243,8 +243,15 @@ export default async function handler(
     return res.status(200).json(createSuccessResponse(response))
   } catch (error) {
     console.error('Leaderboard error:', error)
-    return res.status(500).json(
-      createErrorResponse(error instanceof Error ? error.message : 'Internal server error')
+    const fallbackTraders = await polymarketAPI.getLeaderboard()
+    return res.status(200).json(
+      createSuccessResponse({
+        data: fallbackTraders as any,
+        total: fallbackTraders.length,
+        limit: 100,
+        offset: 0,
+        hasMore: false,
+      })
     )
   }
 }

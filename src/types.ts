@@ -471,3 +471,70 @@ export interface PriceUpdate {
   ask: number;
   timestamp: number;
 }
+
+// ============================================================================
+// LIVE INSIDER / INFORMED-TRADING DETECTION
+// ============================================================================
+// NOTE ON FRAMING: nothing observable at trade time can *prove* a wallet is
+// trading on non-public information. What this module produces is a live
+// "informed-trading likelihood" score built from public on-chain/API signals
+// (position sizing vs. history, wallet freshness, conviction, urgency).
+// Treat flagged wallets as leads to watch, not confirmed insiders — the only
+// way to validate a flag is to check the outcome after the market resolves
+// (see InsiderTrackRecord below).
+
+export interface WalletTradeHistoryStats {
+  wallet: string;
+  tradeCount: number;
+  avgTradeSize: number; // mean totalCost per trade, USD
+  stdDevTradeSize: number;
+  totalVolume: number;
+  distinctMarkets: number;
+  joinedDaysAgo: number;
+  computedAt: number;
+}
+
+export interface InsiderSignalBreakdown {
+  sizeAnomaly: number; // 0-100, trade size vs. this wallet's own history
+  walletFreshness: number; // 0-100, new/thin wallet making a first big move
+  conviction: number; // 0-100, position skew + mid-uncertainty entry (not already-decided odds)
+  urgency: number; // 0-100, willingness to cross multiple book levels / pay through the spread
+  concentration: number; // 0-100, trade size vs. this market's typical trade size (whale-vs-market)
+}
+
+export interface LiveInsiderSignal {
+  wallet: string;
+  userUsername?: string;
+  userDisplayName?: string;
+  conditionId: string;
+  marketId: string;
+  marketTitle: string;
+  outcome: string;
+  side: 'BUY' | 'SELL';
+  price: number;
+  sharesTraded: number;
+  totalCost: number;
+  timestamp: number;
+  hashId: string;
+  insiderScore: number; // 0-100, weighted combination of breakdown
+  breakdown: InsiderSignalBreakdown;
+  reasons: string[]; // human-readable explanations for the flagged components
+}
+
+export interface InsiderWatchConfig {
+  conditionIds?: string[]; // explicit markets to watch; if omitted, auto-picks top-volume active markets
+  autoWatchTopN?: number; // how many top-volume active markets to auto-watch (default 25)
+  pollIntervalMs?: number; // per-market poll interval (default 4000)
+  scoreThreshold?: number; // minimum insiderScore to emit a signal (default 60)
+  minTradeSize?: number; // ignore trades below this USD size (default 250)
+}
+
+// Retrospective validation: was a flagged wallet actually right?
+export interface InsiderTrackRecord {
+  wallet: string;
+  signal: LiveInsiderSignal;
+  resolved: boolean;
+  wonPosition?: boolean; // true if the outcome they bought ended up winning
+  resolvedAt?: number;
+}
+

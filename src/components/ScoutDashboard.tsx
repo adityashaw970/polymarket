@@ -8,6 +8,7 @@ import { TraderCard } from './TraderCard'
 import { OrderBookPanel } from './OrderBookPanel'
 import { EventHolders } from './EventHolders'
 import { NewJoinersScout } from './NewJoinersScout'
+import { InsiderWatchPanel } from './InsiderWatchPanel'
 import {
   APIResponse,
   EventAnalysisResponse,
@@ -76,7 +77,7 @@ export function ScoutDashboard() {
 
   const [minScore, setMinScore] = useState(40)
   const [minPnL, setMinPnL] = useState(0)
-  const [maxPredictions, setMaxPredictions] = useState(25)
+  const [maxPredictions, setMaxPredictions] = useState(999)
   const [sortBy, setSortBy] = useState('smartScore')
   const [limit, setLimit] = useState(DEFAULT_LIMIT)
   const [selectedWallet, setSelectedWallet] = useState<string | null>(null)
@@ -291,6 +292,8 @@ export function ScoutDashboard() {
         onSubmit={fetchLeaderboard}
         loading={loading}
       />
+
+      <InsiderWatchPanel onTraderClick={(wallet) => setSelectedWallet(wallet)} />
 
       {error && (
         <div className="rounded-3xl border border-rose-400/20 bg-rose-400/10 px-4 py-3 text-sm text-rose-200">

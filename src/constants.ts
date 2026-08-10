@@ -230,3 +230,29 @@ export const ERROR_MESSAGES = {
   NETWORK_ERROR: 'Network error, please check your connection',
   INTERNAL_ERROR: 'Internal server error',
 } as const;
+
+// ============================================================================
+// LIVE INSIDER / INFORMED-TRADING DETECTION
+// ============================================================================
+
+export const INSIDER_WATCH_DEFAULTS = {
+  AUTO_WATCH_TOP_N: 25, // top-volume active markets to auto-watch when none specified
+  POLL_INTERVAL_MS: 4000, // per-market trade poll cadence
+  SCORE_THRESHOLD: 60, // minimum insiderScore (0-100) to emit a live signal
+  MIN_TRADE_SIZE: 250, // ignore trades below this USD notional
+  SEEN_HASH_TTL_MS: 30 * 60 * 1000, // dedupe window for processed trade hashIds
+  WALLET_STATS_CACHE_TTL_MS: 2 * 60 * 1000, // how often to refresh a wallet's own trade-size history
+} as const;
+
+export const INSIDER_SCORE_WEIGHTS = {
+  SIZE_ANOMALY: 0.3, // trade size vs. this wallet's own history
+  WALLET_FRESHNESS: 0.2, // new/thin wallet suddenly making a large move
+  CONVICTION: 0.25, // big one-directional bet while the market is still genuinely uncertain
+  URGENCY: 0.1, // willingness to pay through the spread / move the price
+  CONCENTRATION: 0.15, // trade size vs. this market's typical trade size (whale-vs-market)
+} as const;
+
+const insiderWeightSum = Object.values(INSIDER_SCORE_WEIGHTS).reduce((a, b) => a + b, 0);
+if (Math.abs(insiderWeightSum - 1.0) > 0.001) {
+  throw new Error(`Insider score weights do not sum to 1.0: ${insiderWeightSum}`);
+}
