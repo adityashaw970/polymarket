@@ -256,13 +256,37 @@ export function ScoutDashboard() {
                   {formatCurrency(traders[0]?.pnl ?? 0)}
                 </div>
               </div>
-              <div className="rounded-3xl border border-white/10 bg-slate-950/60 p-4">
+              <div
+                className={`rounded-3xl border border-white/10 bg-slate-950/60 p-4 ${
+                  recentJoiners[0] ? 'cursor-pointer transition hover:border-sky-400/40' : ''
+                }`}
+                onClick={() => {
+                  if (recentJoiners[0]?.proxyWallet) {
+                    setSelectedWallet(recentJoiners[0].proxyWallet)
+                  }
+                }}
+              >
                 <div className="text-xs uppercase tracking-[0.22em] text-slate-400">Recent joiner</div>
-                <div className="mt-2 truncate text-lg font-semibold text-white">
-                  {shortLabel(
-                    recentJoiners[0]?.userDisplayName ||
-                      recentJoiners[0]?.userUsername ||
-                      'Waiting for data'
+                <div className="mt-2 flex items-center gap-2 min-w-0">
+                  <span className="truncate text-lg font-semibold text-white">
+                    {shortLabel(
+                      recentJoiners[0]?.userDisplayName ||
+                        recentJoiners[0]?.userUsername ||
+                        'Waiting for data'
+                    )}
+                  </span>
+                  {recentJoiners[0]?.proxyWallet && (
+                    <a
+                      href={`https://polymarket.com/profile/${recentJoiners[0].proxyWallet}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                      }}
+                      className="shrink-0 text-[11px] text-sky-300 hover:text-sky-200"
+                    >
+                      view ↗
+                    </a>
                   )}
                 </div>
                 <div className="mt-1 text-xs text-slate-400">
@@ -391,11 +415,28 @@ export function ScoutDashboard() {
           </div>
           <div className="mt-4 space-y-3 max-h-[47vw] overflow-y-auto pr-1">
             {recentJoiners.map((trader) => (
-              <div key={trader.proxyWallet} className="rounded-2xl border border-white/10 bg-slate-950/60 p-4">
+              <div
+                key={trader.proxyWallet}
+                onClick={() => setSelectedWallet(trader.proxyWallet)}
+                className="cursor-pointer rounded-2xl border border-white/10 bg-slate-950/60 p-4 transition hover:border-sky-400/40"
+              >
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="truncate text-sm font-semibold text-white">
-                      {shortLabel(trader.userDisplayName || trader.userUsername || trader.proxyWallet.slice(0, 8))}
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-sm font-semibold text-white">
+                        {shortLabel(trader.userDisplayName || trader.userUsername || trader.proxyWallet.slice(0, 8))}
+                      </span>
+                      <a
+                        href={`https://polymarket.com/profile/${trader.proxyWallet}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                        }}
+                        className="shrink-0 text-[11px] text-sky-300 hover:text-sky-200"
+                      >
+                        view ↗
+                      </a>
                     </div>
                     <div className="mt-1 truncate text-xs text-slate-400">
                       {formatJoinDate(trader.joinedAt, trader.joinedDaysAgo)} joined - {formatPercent(trader.winRate)}
