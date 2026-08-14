@@ -5,24 +5,39 @@
 // identity, so wallet-attributed "live" trades have to come from the Data
 // API's /trades endpoint. This poller watches a set of markets, polls each
 // on a short interval, dedupes new fills, enriches them with each wallet's
-// own trading history, scores them, and emits LiveInsiderSignal events.
+// own trading history AND with cross-wallet flow (coordination clusters),
+// scores them, attaches a manual copy-trade plan, opens a *simulated* paper
+// position for the strong ones, and emits LiveInsiderSignal events.
 //
 // It's a singleton (getInsiderPoller) so one poller instance is shared across
 // all SSE clients within the same server process instead of one poll loop
 // per connected browser tab.
+//
+// HONESTY NOTE: every signal comes from a real observed fill on the Data API.
+// There is no synthesized/"demo" flow — if the API is quiet the feed is simply
+// empty. Real fills drive the score, the ledger, and the validation loop, so
+// the performance numbers reflect only trades that actually happened.
 
 import { EventEmitter } from 'events'
 
-import { INSIDER_WATCH_DEFAULTS } from './constants'
+import { COORDINATION_DEFAULTS, INSIDER_WATCH_DEFAULTS } from './constants'
 import { polymarketAPI } from './polymarket-api'
 import { buildWalletTradeHistoryStats, scoreLiveTrade } from './insider-live-scorer'
-import { InsiderWatchConfig, LiveInsiderSignal, UserTrade, UserProfile } from './types'
-import { generateMockLiveSignals } from './mock-data'
+import { MarketFlowTracker } from './market-flow-tracker'
+import { buildCopyTradeGuidance } from './copy-trade-advisor'
+import { getPaperTrader } from './paper-trader'
+import { cache } from './cache'
+import { CopyTradeGuidance, InsiderWatchConfig, LiveInsiderSignal, UserTrade, UserProfile } from './types'
 
 interface WatchedMarket {
   conditionId: string
   marketTitle: string
 }
+
+// Fetch wallet history + record coordination for any fill at/above this size,
+// even if it's below the (larger) emit threshold — small fresh-wallet fills are
+// exactly the coordinated pattern we want the cluster detector to see.
+const COORD_RECORD_FLOOR = 10
 
 class ExpiringSet {
   private readonly ttlMs: number
@@ -49,19 +64,28 @@ class ExpiringSet {
   }
 }
 
+/** Remove a single occurrence of `value` from `arr` (to exclude a trade from its own baseline). */
+function withoutOne(arr: number[], value: number): number[] {
+  const idx = arr.indexOf(value)
+  if (idx === -1) return arr
+  const copy = arr.slice()
+  copy.splice(idx, 1)
+  return copy
+}
+
 export class LiveInsiderPoller extends EventEmitter {
   private config: Required<InsiderWatchConfig>
   private watchedMarkets: WatchedMarket[] = []
   private timer: ReturnType<typeof setInterval> | null = null
   private isPolling = false
   private lastMarketRefresh = 0
-  private mockSignalIdx = 0
   private readonly seenHashes = new ExpiringSet(INSIDER_WATCH_DEFAULTS.SEEN_HASH_TTL_MS)
   private readonly walletStatsCache = new Map<
     string,
     { stats: ReturnType<typeof buildWalletTradeHistoryStats>; profile: UserProfile | null; cachedAt: number }
   >()
   private readonly lastPriceByToken = new Map<string, number>()
+  private readonly flowTracker = new MarketFlowTracker()
   private listenerCount_ = 0
 
   constructor(config: InsiderWatchConfig = {}) {
@@ -149,11 +173,10 @@ export class LiveInsiderPoller extends EventEmitter {
           marketTitle: m.title,
         }))
     } catch {
-      // Use fallback watched markets
-      this.watchedMarkets = [
-        { conditionId: '0xbtc150kconditionid000000000000000000000000000000000000000000001', marketTitle: 'Will Bitcoin reach $150,000 in 2026?' },
-        { conditionId: '0xfedratecutconditionid00000000000000000000000000000000000000001', marketTitle: 'Fed Rate Cut in September 2026?' },
-      ]
+      // Honest failure: if we can't fetch the top markets, watch nothing this
+      // cycle rather than polling fabricated condition IDs. The next refresh
+      // retries; the live feed simply stays empty until real markets load.
+      this.watchedMarkets = []
     }
   }
 
@@ -184,36 +207,57 @@ export class LiveInsiderPoller extends EventEmitter {
     return entry
   }
 
+  /**
+   * Check if a wallet is in the known-insiders cache (from top-insiders API).
+   * Returns the curve insider score if found, or null if not a known insider.
+   */
+  private getKnownInsiderInfo(wallet: string): { isKnownInsider: boolean; knownInsiderScore?: number } {
+    // Check the top-insiders API cache
+    const cachedTopInsiders = cache.get<{ insiders: Array<{ wallet: string; curveAnalysis: { score: number } }> }>('top-insiders')
+    if (cachedTopInsiders?.insiders) {
+      const match = cachedTopInsiders.insiders.find(i => i.wallet === wallet)
+      if (match) {
+        return { isKnownInsider: true, knownInsiderScore: match.curveAnalysis.score }
+      }
+    }
+
+    // Also check the proven-wallets API cache (uses a different cache key)
+    const cachedProven = cache.get<{ wallets: Array<{ wallet: string; insiderScore: number }> }>('proven-wallets-v2')
+    if (cachedProven?.wallets) {
+      const match = cachedProven.wallets.find(w => w.wallet === wallet)
+      if (match) {
+        return { isKnownInsider: true, knownInsiderScore: match.insiderScore }
+      }
+    }
+
+    return { isKnownInsider: false }
+  }
+
   private async pollOnce(): Promise<void> {
     if (this.isPolling) return
     this.isPolling = true
-    let totalProcessed = 0
+    const now = Date.now()
     try {
       // Re-fetch top markets periodically if auto-watching
-      if (this.config.conditionIds.length === 0 && Date.now() - this.lastMarketRefresh > 5 * 60 * 1000) {
+      if (this.config.conditionIds.length === 0 && now - this.lastMarketRefresh > 5 * 60 * 1000) {
         await this.refreshWatchedMarkets()
       }
       for (const market of this.watchedMarkets) {
         try {
-          const processed = await this.pollMarket(market)
-          totalProcessed += processed
+          await this.pollMarket(market, now)
         } catch {
           // ignore error per market
         }
       }
 
-      // If no new trades found from API, emit a simulated live signal for demo/live view
-      if (totalProcessed === 0) {
-        const mockSignals = generateMockLiveSignals()
-        const mockSignal = {
-          ...mockSignals[this.mockSignalIdx % mockSignals.length],
-          hashId: `0xsignal_${Date.now()}_${this.mockSignalIdx}`,
-          timestamp: Date.now(),
-        }
-        this.mockSignalIdx++
-        if (mockSignal.insiderScore >= this.config.scoreThreshold && mockSignal.totalCost >= this.config.minTradeSize) {
-          this.emit('signal', mockSignal)
-        }
+      // Reconcile the simulated ledger off live prices (throttled internally).
+      try {
+        await getPaperTrader().markToMarket(
+          (asset) => polymarketAPI.getPrice(asset).then((p) => p.price),
+          now
+        )
+      } catch {
+        // ignore ledger marking failure — never let it break the poll loop
       }
     } finally {
       this.isPolling = false
@@ -224,7 +268,7 @@ export class LiveInsiderPoller extends EventEmitter {
     return trade.hashId || `${trade.proxyWallet}:${trade.timestamp}:${trade.sharesTraded}:${trade.pricePerShare}`
   }
 
-  private async pollMarket(market: WatchedMarket): Promise<number> {
+  private async pollMarket(market: WatchedMarket, now: number): Promise<number> {
     let trades: UserTrade[] = []
     try {
       trades = await polymarketAPI.getTrades({
@@ -240,40 +284,93 @@ export class LiveInsiderPoller extends EventEmitter {
     const newTrades = trades.filter((t) => !this.seenHashes.has(this.getTradeDedupeKey(t)))
     if (newTrades.length === 0) return 0
 
-    const marketAvgTradeSize =
-      trades.length > 0 ? trades.reduce((a, t) => a + t.totalCost, 0) / trades.length : 0
+    // Robust baseline pool: sizes of ALL recent fills in this market (the scorer
+    // takes the median of the *other* fills, so one whale can't inflate its own
+    // baseline the way the old mean-including-self did).
+    const marketSizes = trades.map((t) => t.totalCost)
 
     let count = 0
-    // Oldest-first so prevPrice/urgency reflects the real sequence of fills.
+    // Oldest-first so prevPrice/urgency and cluster growth reflect real sequence.
     for (const trade of [...newTrades].reverse()) {
       const dedupeKey = this.getTradeDedupeKey(trade)
       this.seenHashes.add(dedupeKey)
-      if (trade.totalCost < this.config.minTradeSize) continue
+      if (trade.totalCost < COORD_RECORD_FLOOR) continue
 
-      await this.processTrade(trade, marketAvgTradeSize)
-      count++
+      const emitted = await this.processTrade(trade, marketSizes, now)
+      if (emitted) count++
     }
     return count
   }
 
-  private async processTrade(trade: UserTrade, marketAvgTradeSize: number): Promise<void> {
+  /**
+   * Enrich, score, and (if strong enough) attach guidance + open a paper
+   * position + emit a signal. Returns true only when a signal was emitted.
+   */
+  private async processTrade(trade: UserTrade, marketSizes: number[], now: number): Promise<boolean> {
     const { stats: walletStats, profile } = await this.getWalletStats(trade.proxyWallet)
-    const tokenKey = `${trade.conditionId}:${trade.outcomeIndex ?? trade.outcome}`
+    const outcomeKey = trade.outcomeIndex ?? trade.outcome
+    const tokenKey = `${trade.conditionId}:${outcomeKey}`
     const prevPrice = this.lastPriceByToken.get(tokenKey)
 
-    const signal: LiveInsiderSignal = scoreLiveTrade({
+    // Feed the coordination tracker (fresh = new/thin wallet), then read cluster
+    // context back — recording first means this fill counts toward its own cluster.
+    const isFresh =
+      walletStats.tradeCount <= COORDINATION_DEFAULTS.FRESH_WALLET_MAX_TRADES ||
+      walletStats.joinedDaysAgo <= COORDINATION_DEFAULTS.FRESH_WALLET_MAX_DAYS
+    this.flowTracker.recordFill(
+      trade.conditionId,
+      outcomeKey,
+      { wallet: trade.proxyWallet, side: trade.side, notional: trade.totalCost, isFresh, timestamp: trade.timestamp || now },
+      now
+    )
+    const coordination =
+      this.flowTracker.getContext(trade.conditionId, outcomeKey, trade.outcome, trade.side, now) ?? undefined
+
+    // Cross-reference against known insiders from P&L curve analysis
+    const insiderInfo = this.getKnownInsiderInfo(trade.proxyWallet)
+
+    const signal = scoreLiveTrade({
       trade,
       walletStats,
-      marketAvgTradeSize,
+      marketTradeSizes: withoutOne(marketSizes, trade.totalCost),
       prevPrice,
+      coordination,
       userDisplayName: profile?.displayName || profile?.username,
+      isKnownInsider: insiderInfo.isKnownInsider,
+      knownInsiderScore: insiderInfo.knownInsiderScore,
     })
 
     this.lastPriceByToken.set(tokenKey, trade.pricePerShare)
 
+    // Below the emit floor: recorded for coordination, but not surfaced/traded.
+    if (trade.totalCost < this.config.minTradeSize) return false
+
     this.emit('trade', signal) // every qualifying trade, for volume/debug views
+
     if (signal.insiderScore >= this.config.scoreThreshold) {
+      // Attach an actionable manual copy-trade plan (checks book depth if we
+      // have the outcome's CLOB token id), then open a simulated position.
+      signal.guidance = await this.buildGuidanceFor(signal)
+      try {
+        getPaperTrader().maybeOpen(signal, now)
+      } catch {
+        // never let ledger bookkeeping break the live feed
+      }
       this.emit('signal', signal)
+      return true
+    }
+    return false
+  }
+
+  private async buildGuidanceFor(signal: LiveInsiderSignal): Promise<CopyTradeGuidance | undefined> {
+    let book = null
+    if (signal.asset) {
+      book = await polymarketAPI.getOrderBook(signal.asset).catch(() => null)
+    }
+    try {
+      return buildCopyTradeGuidance({ signal, book })
+    } catch {
+      return undefined
     }
   }
 }

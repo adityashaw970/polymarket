@@ -7,23 +7,41 @@
 // to typical size in this market. This is a leading indicator, not proof —
 // pair it with InsiderTrackRecord validation after markets resolve to see
 // which flagged wallets actually end up right more often than chance.
+//
+// KNOWN-INSIDER BOOST: if a wallet has already been identified by the P&L
+// curve analyzer (high win rate, monotonic curve, low drawdown), any trade
+// from that wallet gets a significant score boost — we already *know* they
+// have an edge, so even a modestly-sized trade is worth surfacing.
 
-import { INSIDER_SCORE_WEIGHTS } from './constants'
+import { INSIDER_SCORE_WEIGHTS, COORDINATION_DEFAULTS } from './constants'
 import {
+  CoordinationContext,
   InsiderSignalBreakdown,
   LiveInsiderSignal,
   UserTrade,
   WalletTradeHistoryStats,
 } from './types'
+import { calculateMedian } from './utils'
 
 export interface ScoreTradeContext {
   trade: UserTrade
   walletStats: WalletTradeHistoryStats
-  /** Average totalCost of recent trades in this same market (for concentration). */
-  marketAvgTradeSize: number
+  /**
+   * totalCost of other recent trades in this same market, EXCLUDING the trade
+   * being scored, used as a robust (median) baseline for concentration. Passing
+   * the other fills — not an average that includes the whale itself — is what
+   * stops a large trade from inflating its own baseline.
+   */
+  marketTradeSizes?: number[]
   /** Previous trade price for this token, if known (for urgency). */
   prevPrice?: number
+  /** Cluster context for this outcome from the market-flow tracker. */
+  coordination?: CoordinationContext
   userDisplayName?: string
+  /** If true, this wallet has been identified as an insider by P&L curve analysis. */
+  isKnownInsider?: boolean
+  /** The curve insider score (0-100) for this wallet, if known. */
+  knownInsiderScore?: number
 }
 
 function clamp(value: number, min = 0, max = 100): number {
@@ -35,12 +53,12 @@ function clamp(value: number, min = 0, max = 100): number {
 function scoreSizeAnomaly(trade: UserTrade, stats: WalletTradeHistoryStats): number {
   if (stats.tradeCount < 2) {
     // No real baseline yet — judge purely on absolute size.
-    return clamp((trade.totalCost / 2000) * 100)
+    return clamp((trade.totalCost / 500) * 100)
   }
   const std = Math.max(stats.stdDevTradeSize, stats.avgTradeSize * 0.25, 1)
   const z = (trade.totalCost - stats.avgTradeSize) / std
-  // z of 0 -> 0, z of 3+ -> 100
-  return clamp((z / 3) * 100)
+  // z of 0 -> 0, z of 2+ -> 100
+  return clamp((z / 2) * 100)
 }
 
 /** New or thin-history wallets suddenly transacting are more interesting. */
@@ -57,7 +75,8 @@ function scoreWalletFreshness(stats: WalletTradeHistoryStats): number {
  */
 function scoreConviction(trade: UserTrade): number {
   const uncertainty = Math.max(0, 1 - Math.abs(trade.pricePerShare - 0.5) * 2) // 1 at 50c, 0 at extremes
-  const sizeFactor = clamp((trade.totalCost / 5000) * 100) / 100 // 0-1, saturates at $5k+
+  // Saturate at $500 — real Polymarket trades are often $50-$500, not $2K-$5K
+  const sizeFactor = clamp((trade.totalCost / 500) * 100) / 100 // 0-1, saturates at $500+
   return clamp(uncertainty * sizeFactor * 100)
 }
 
@@ -69,12 +88,53 @@ function scoreUrgency(trade: UserTrade, prevPrice?: number): number {
   return clamp((move / 0.05) * 100)
 }
 
-/** Trade size vs. what's typical for this specific market right now. */
-function scoreConcentration(trade: UserTrade, marketAvgTradeSize: number): number {
-  if (marketAvgTradeSize <= 0) return 0
-  const ratio = trade.totalCost / marketAvgTradeSize
-  // 1x typical -> 0, 5x+ typical -> 100
-  return clamp(((ratio - 1) / 4) * 100)
+/**
+ * Trade size vs. what's typical for this specific market right now.
+ * Uses the MEDIAN of the other recent fills (not the mean, and not including
+ * this trade) so a single whale can't quietly inflate its own baseline and
+ * hide. Falls back to an absolute-size heuristic when there's no local history.
+ */
+function scoreConcentration(trade: UserTrade, marketTradeSizes: number[] = []): number {
+  const others = marketTradeSizes.filter((s) => s > 0)
+  if (others.length < 3) {
+    // Not enough neighbours for a reliable baseline — judge on absolute size.
+    // Saturate at $500 for real Polymarket trade sizes
+    return clamp((trade.totalCost / 500) * 100)
+  }
+  const baseline = calculateMedian(others)
+  if (baseline <= 0) return clamp((trade.totalCost / 500) * 100)
+  const ratio = trade.totalCost / baseline
+  // 1x typical -> 0, 3x+ typical -> 100
+  return clamp(((ratio - 1) / 2) * 100)
+}
+
+/**
+ * The strongest *live* tell: several distinct wallets — especially fresh ones —
+ * piling into the same outcome inside a short window, all on the same side.
+ * A lone whale can be a market maker or a degen; a coordinated fresh-wallet
+ * cluster looks far more like distributed informed money.
+ */
+function scoreCoordination(coordination?: CoordinationContext): number {
+  if (!coordination) return 0
+  const { distinctWallets, freshWallets, sameDirectionRatio } = coordination
+  if (distinctWallets < COORDINATION_DEFAULTS.MIN_CLUSTER_WALLETS) return 0
+
+  // Distinct-wallet count: MIN -> ~20, STRONG+ -> 70 (before fresh/dir factors)
+  const span = Math.max(
+    1,
+    COORDINATION_DEFAULTS.STRONG_CLUSTER_WALLETS - COORDINATION_DEFAULTS.MIN_CLUSTER_WALLETS
+  )
+  const clusterScore = clamp(
+    ((distinctWallets - COORDINATION_DEFAULTS.MIN_CLUSTER_WALLETS) / span) * 70 + 20,
+    0,
+    70
+  )
+  // Fresh-wallet fraction adds up to +30.
+  const freshFraction = distinctWallets > 0 ? freshWallets / distinctWallets : 0
+  const freshBonus = clamp(freshFraction, 0, 1) * 30
+  // A split cluster (people taking both sides) is not coordination — gate on it.
+  const directional = clamp(sameDirectionRatio, 0, 1)
+  return clamp((clusterScore + freshBonus) * directional)
 }
 
 function buildReasons(breakdown: InsiderSignalBreakdown, trade: UserTrade): string[] {
@@ -96,27 +156,46 @@ function buildReasons(breakdown: InsiderSignalBreakdown, trade: UserTrade): stri
   if (breakdown.concentration >= 60) {
     reasons.push('Trade size is several multiples of this market\u2019s typical trade')
   }
+  if (breakdown.coordination >= 60) {
+    reasons.push('Multiple wallets hit this same outcome within minutes \u2014 coordinated cluster')
+  }
   return reasons
 }
 
 export function scoreLiveTrade(ctx: ScoreTradeContext): LiveInsiderSignal {
-  const { trade, walletStats, marketAvgTradeSize, prevPrice, userDisplayName } = ctx
+  const { trade, walletStats, marketTradeSizes, prevPrice, coordination, userDisplayName, isKnownInsider, knownInsiderScore } = ctx
 
   const breakdown: InsiderSignalBreakdown = {
     sizeAnomaly: scoreSizeAnomaly(trade, walletStats),
     walletFreshness: scoreWalletFreshness(walletStats),
     conviction: scoreConviction(trade),
     urgency: scoreUrgency(trade, prevPrice),
-    concentration: scoreConcentration(trade, marketAvgTradeSize),
+    concentration: scoreConcentration(trade, marketTradeSizes),
+    coordination: scoreCoordination(coordination),
   }
 
-  const insiderScore = clamp(
+  let insiderScore = clamp(
     breakdown.sizeAnomaly * INSIDER_SCORE_WEIGHTS.SIZE_ANOMALY +
       breakdown.walletFreshness * INSIDER_SCORE_WEIGHTS.WALLET_FRESHNESS +
       breakdown.conviction * INSIDER_SCORE_WEIGHTS.CONVICTION +
       breakdown.urgency * INSIDER_SCORE_WEIGHTS.URGENCY +
-      breakdown.concentration * INSIDER_SCORE_WEIGHTS.CONCENTRATION
+      breakdown.concentration * INSIDER_SCORE_WEIGHTS.CONCENTRATION +
+      breakdown.coordination * INSIDER_SCORE_WEIGHTS.COORDINATION
   )
+
+  // KNOWN-INSIDER BOOST: if the P&L curve analyzer has already identified this
+  // wallet as having an insider-like trading pattern, boost the score significantly.
+  // A wallet with a 80+ curve score gets +25, a 60+ gets +15, 40+ gets +8.
+  // This ensures ANY trade from a known insider gets surfaced.
+  if (isKnownInsider && knownInsiderScore) {
+    const boost = knownInsiderScore >= 80 ? 25 : knownInsiderScore >= 60 ? 15 : 8
+    insiderScore = clamp(insiderScore + boost)
+  }
+
+  const reasons = buildReasons(breakdown, trade)
+  if (isKnownInsider) {
+    reasons.unshift(`🔴 Known insider wallet (curve score: ${knownInsiderScore ?? '?'})`)
+  }
 
   return {
     wallet: trade.proxyWallet,
@@ -132,9 +211,14 @@ export function scoreLiveTrade(ctx: ScoreTradeContext): LiveInsiderSignal {
     totalCost: trade.totalCost,
     timestamp: trade.timestamp,
     hashId: trade.hashId,
+    asset: trade.asset,
+    outcomeIndex: trade.outcomeIndex,
     insiderScore: Math.round(insiderScore * 10) / 10,
     breakdown,
-    reasons: buildReasons(breakdown, trade),
+    reasons,
+    coordination,
+    isKnownInsider,
+    knownInsiderScore,
   }
 }
 

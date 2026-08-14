@@ -254,14 +254,14 @@ async function resolveToSlug(
       if (allEvents.length > 0) {
         return { slug: allEvents[0].slug, resolvedVia: `search:${allEvents[0].slug}` }
       }
-      return { slug: 'will-bitcoin-hit-150k-in-2026', resolvedVia: 'fallback:will-bitcoin-hit-150k-in-2026' }
+      return { error: `No events matched "${kw}". Try a different keyword, or pass ?slug= / ?url= directly.` }
     }
 
     const best = scored[0].event
     return { slug: best.slug, resolvedVia: `search:${best.slug}` }
   }
 
-  return { slug: 'will-bitcoin-hit-150k-in-2026', resolvedVia: 'default:will-bitcoin-hit-150k-in-2026' }
+  return { error: 'Provide a query: ?q=<keyword>, ?slug=<event-slug>, or ?url=<polymarket-url>.' }
 }
 
 // ── Handler ───────────────────────────────────────────────────────────────────

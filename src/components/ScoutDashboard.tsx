@@ -9,6 +9,8 @@ import { OrderBookPanel } from './OrderBookPanel'
 import { EventHolders } from './EventHolders'
 import { NewJoinersScout } from './NewJoinersScout'
 import { InsiderWatchPanel } from './InsiderWatchPanel'
+import { ProvenWinnersPanel } from './ProvenWinnersPanel'
+import { ArbitragePanel } from './ArbitragePanel'
 import {
   APIResponse,
   EventAnalysisResponse,
@@ -294,6 +296,10 @@ export function ScoutDashboard() {
       />
 
       <InsiderWatchPanel onTraderClick={(wallet) => setSelectedWallet(wallet)} />
+
+      <ProvenWinnersPanel onTraderClick={(wallet) => setSelectedWallet(wallet)} />
+
+      {/* <ArbitragePanel /> */}
 
       {error && (
         <div className="rounded-3xl border border-rose-400/20 bg-rose-400/10 px-4 py-3 text-sm text-rose-200">

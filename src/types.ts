@@ -500,6 +500,7 @@ export interface InsiderSignalBreakdown {
   conviction: number; // 0-100, position skew + mid-uncertainty entry (not already-decided odds)
   urgency: number; // 0-100, willingness to cross multiple book levels / pay through the spread
   concentration: number; // 0-100, trade size vs. this market's typical trade size (whale-vs-market)
+  coordination: number; // 0-100, multiple (often fresh) wallets hitting the same outcome within minutes
 }
 
 export interface LiveInsiderSignal {
@@ -516,9 +517,57 @@ export interface LiveInsiderSignal {
   totalCost: number;
   timestamp: number;
   hashId: string;
+  asset?: string; // CLOB token id for the outcome, when known (used for live pricing / paper marks)
+  outcomeIndex?: number;
   insiderScore: number; // 0-100, weighted combination of breakdown
   breakdown: InsiderSignalBreakdown;
   reasons: string[]; // human-readable explanations for the flagged components
+  coordination?: CoordinationContext; // cluster context, if this outcome is being hit by multiple wallets
+  guidance?: CopyTradeGuidance; // actionable copy-trade plan (manual execution by the user)
+  simulated?: boolean; // defensive guard: if ever true, this is NOT a real observed fill and must never enter the ledger. No code path sets it today (demo synthesis was removed).
+  isKnownInsider?: boolean; // true if this wallet was identified by P&L curve analysis
+  knownInsiderScore?: number; // the curve insider score (0-100) for this wallet
+}
+
+// ---------------------------------------------------------------------------
+// COORDINATION / CLUSTER DETECTION
+// ---------------------------------------------------------------------------
+// The single strongest live tell is not one whale — it's several independent
+// (often freshly funded) wallets converging on the *same* outcome inside a
+// short window. This context is produced by the market-flow tracker and folded
+// into the score as a sixth factor.
+
+export interface CoordinationContext {
+  conditionId: string;
+  outcome: string;
+  windowMs: number; // rolling window these stats were computed over
+  distinctWallets: number; // distinct wallets hitting this outcome in the window
+  freshWallets: number; // of those, how many are new/thin (higher = more suspicious)
+  combinedNotional: number; // total USD into this outcome in the window
+  sameDirectionRatio: number; // 0-1, share of window notional going the same side as this trade
+  firstSeenAt: number;
+  lastSeenAt: number;
+}
+
+// ---------------------------------------------------------------------------
+// COPY-TRADE GUIDANCE (MANUAL EXECUTION)
+// ---------------------------------------------------------------------------
+// Turns a signal into a concrete, self-contained plan the user places by hand.
+// This never submits orders — it only tells the user what a disciplined
+// follow-of-the-signal would look like, with hard risk limits.
+
+export interface CopyTradeGuidance {
+  action: 'COPY' | 'WATCH' | 'AVOID';
+  side: 'BUY' | 'SELL';
+  outcome: string;
+  entryPrice: number; // the signal's fill price, for reference
+  maxEntryPrice: number; // do not chase above this (buys) / below this (sells)
+  suggestedStakeUsd: number; // position size the plan would take, risk-capped
+  takeProfitPrice: number; // price to scale out / close for profit
+  stopPrice: number; // price to cut the position if it goes against you
+  estimatedEdge: number; // 0-1, model's rough edge estimate driving the stake
+  confidence: number; // 0-100, how much to trust this plan (tracks insiderScore + liquidity)
+  rationale: string[]; // plain-language why, incl. liquidity/slippage caveats
 }
 
 export interface InsiderWatchConfig {
@@ -529,6 +578,72 @@ export interface InsiderWatchConfig {
   minTradeSize?: number; // ignore trades below this USD size (default 250)
 }
 
+// ---------------------------------------------------------------------------
+// PAPER TRADING LEDGER (PROVE THE EDGE BEFORE RISKING CASH)
+// ---------------------------------------------------------------------------
+// Every high-confidence signal optionally opens a *simulated* position. We
+// mark it to market off live prices and settle it when the market resolves.
+// The aggregate hit-rate / P&L / ROI is what tells the user whether the
+// detector actually has an edge — and the per-wallet track record implements
+// the InsiderTrackRecord validation loop for real.
+
+export type PaperPositionStatus = 'OPEN' | 'CLOSED' | 'SETTLED';
+
+export interface PaperPosition {
+  id: string; // stable id (derived from the originating signal hash)
+  wallet: string; // the wallet we copied
+  conditionId: string;
+  asset?: string; // CLOB token id, for live marks
+  marketTitle: string;
+  outcome: string;
+  side: 'BUY' | 'SELL';
+  entryPrice: number;
+  shares: number;
+  stakeUsd: number; // cash committed at entry
+  openedAt: number;
+  insiderScore: number; // score at entry, for calibration buckets
+  status: PaperPositionStatus;
+  // Marking / exit
+  markPrice: number; // latest known price for the outcome
+  markedAt: number;
+  takeProfitPrice: number;
+  stopPrice: number;
+  exitPrice?: number;
+  closedAt?: number;
+  closeReason?: 'TAKE_PROFIT' | 'STOP' | 'RESOLVED_WIN' | 'RESOLVED_LOSS' | 'MANUAL';
+  realizedPnl?: number; // USD, set when closed/settled
+  unrealizedPnl: number; // USD, updated on each mark
+}
+
+export interface ScoreCalibrationBucket {
+  bucket: string; // e.g. "60-69"
+  minScore: number;
+  maxScore: number;
+  positions: number;
+  wins: number;
+  hitRate: number; // wins / settled positions in this bucket
+  netPnl: number;
+}
+
+export interface PaperLedgerStats {
+  openPositions: number;
+  closedPositions: number;
+  totalPositions: number;
+  wins: number;
+  losses: number;
+  hitRate: number; // wins / settled
+  grossProfit: number;
+  grossLoss: number;
+  netPnl: number;
+  totalStaked: number;
+  roi: number; // netPnl / totalStaked
+  unrealizedPnl: number; // open positions marked to market
+  avgHoldMs: number;
+  calibration: ScoreCalibrationBucket[]; // does a higher score actually mean a higher hit-rate?
+  topWallets: InsiderTrackRecordSummary[]; // best validated copy targets
+  updatedAt: number;
+}
+
 // Retrospective validation: was a flagged wallet actually right?
 export interface InsiderTrackRecord {
   wallet: string;
@@ -536,5 +651,55 @@ export interface InsiderTrackRecord {
   resolved: boolean;
   wonPosition?: boolean; // true if the outcome they bought ended up winning
   resolvedAt?: number;
+}
+
+// Rolled-up per-wallet validation across many signals (the feedback loop).
+export interface InsiderTrackRecordSummary {
+  wallet: string;
+  userDisplayName?: string;
+  signals: number; // how many signals this wallet generated
+  settled: number; // how many have resolved / closed
+  wins: number;
+  hitRate: number;
+  netPnl: number; // simulated USD across this wallet's copied positions
+  avgInsiderScore: number;
+}
+
+// ============================================================================
+// ARBITRAGE (RISK-FREE LOCK-IN SCANNER)
+// ============================================================================
+// In a binary market the two CLOB tokens (YES / NO) are complementary: exactly
+// one redeems for $1 at resolution. So buying one of each guarantees a $1
+// payout. Whenever the two best *ask* prices sum to less than $1 you can buy
+// the pair for less than it is guaranteed to be worth — a risk-free lock-in.
+// All figures are GROSS (before gas + CLOB fees) and are computed from the
+// live order book only; nothing here places an order.
+
+export interface ArbitrageLeg {
+  tokenId: string; // CLOB token id for this outcome
+  outcome: string; // e.g. "Yes" / "No"
+  bestAsk: number; // lowest ask price currently offered
+  bestAskSize: number; // size (shares) available at the best ask
+  askLevels: number; // number of ask levels present in the book
+}
+
+export interface ArbitrageOpportunity {
+  conditionId: string;
+  marketId: string;
+  slug: string;
+  title: string;
+  question: string;
+  volume24hr: number;
+  liquidity: number;
+  endDate: string;
+  yes: ArbitrageLeg; // outcome index 0
+  no: ArbitrageLeg; // outcome index 1
+  bestPairCost: number; // bestAsk(yes) + bestAsk(no) — the "S" below $1
+  edge: number; // 1 - bestPairCost, gross profit per $1 pair at top of book
+  profitPer100: number; // gross $ profit per $100 deployed at the best pair
+  maxPairs: number; // total complementary pairs capturable while the sum stays < $1
+  capitalToCapture: number; // USD needed to sweep every profitable pair
+  maxProfit: number; // gross USD locked in after sweeping all profitable pairs
+  computedAt: number;
 }
 

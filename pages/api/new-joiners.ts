@@ -175,44 +175,10 @@ export default async function handler(
     return res.status(200).json(createSuccessResponse(response))
   } catch (error) {
     console.error('New joiners error:', error)
-    const fallbackData: NewJoinerTrader[] = [
-      {
-        proxyWallet: '0x3a9d288f12c49b014f4e7c3b9b47e2b109312a01',
-        userUsername: 'alpha_hunter',
-        userDisplayName: 'Alpha Hunter',
-        predictionsCount: 3,
-        totalSharesBought: 45000,
-        redemptionsCount: 0,
-        pnl: 341200,
-        volume: 1240000,
-        joinedAt: Date.now() - 4 * 86400 * 1000,
-        joinedDaysAgo: 4,
-      },
-      {
-        proxyWallet: '0x19a4e819b9b4f2c019d38104e5781a910bf44c12',
-        userUsername: 'crypto_insider',
-        userDisplayName: 'Crypto Insider',
-        predictionsCount: 2,
-        totalSharesBought: 62000,
-        redemptionsCount: 0,
-        pnl: 215600,
-        volume: 820000,
-        joinedAt: Date.now() - 2 * 86400 * 1000,
-        joinedDaysAgo: 2,
-      },
-      {
-        proxyWallet: '0x99a10f823101928a410b0294fe5b709124a918e3',
-        userUsername: 'silent_shark',
-        userDisplayName: 'Silent Shark',
-        predictionsCount: 4,
-        totalSharesBought: 38000,
-        redemptionsCount: 0,
-        pnl: 174500,
-        volume: 610000,
-        joinedAt: Date.now() - 5 * 86400 * 1000,
-        joinedDaysAgo: 5,
-      },
-    ]
-    return res.status(200).json(createSuccessResponse({ data: fallbackData, total: fallbackData.length, limit: 50 }))
+    // Honest failure: no fabricated "new joiner" wallets. Surface the error so
+    // the UI shows a real failure state instead of made-up traders.
+    return res
+      .status(502)
+      .json(createErrorResponse('Failed to load new joiners from Polymarket. Please retry.'))
   }
 }

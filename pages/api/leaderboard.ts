@@ -243,15 +243,9 @@ export default async function handler(
     return res.status(200).json(createSuccessResponse(response))
   } catch (error) {
     console.error('Leaderboard error:', error)
-    const fallbackTraders = await polymarketAPI.getLeaderboard()
-    return res.status(200).json(
-      createSuccessResponse({
-        data: fallbackTraders as any,
-        total: fallbackTraders.length,
-        limit: 100,
-        offset: 0,
-        hasMore: false,
-      })
-    )
+    // Honest failure: surface the error instead of returning fabricated traders.
+    return res
+      .status(502)
+      .json(createErrorResponse('Failed to load leaderboard from Polymarket. Please retry.'))
   }
 }

@@ -9,13 +9,6 @@ import {
   isValidWallet,
 } from './utils'
 import {
-  MOCK_EVENTS,
-  MOCK_LEADERBOARD_USERS,
-  getMockOrderBook,
-  getMockPositions,
-  getMockTrades,
-} from './mock-data'
-import {
   CLOBPrice,
   GammaEvent,
   GammaMarket,
@@ -38,6 +31,14 @@ type RawLeaderboardRow = {
   profileImage?: string
   xUsername?: string
   verifiedBadge?: boolean
+  // Fields the Data API /v1/leaderboard actually returns but were previously ignored:
+  traded?: number          // number of distinct markets traded
+  markets_traded?: number  // alias for traded
+  predictions?: number     // number of predictions placed
+  lastTradeTimestamp?: number | string
+  joinTimestamp?: number | string
+  joinDate?: string        // ISO date when the wallet first traded
+  largestPosition?: number
 }
 
 type RawMarket = Partial<GammaMarket> & {
@@ -216,6 +217,21 @@ function normalizeLeaderboardTimePeriod(
 }
 
 function normalizeLeaderboardRow(row: RawLeaderboardRow): LeaderboardUser {
+  // Extract predictions count from whichever field the API provides
+  const predictionsCount = toNumber(row.traded) || toNumber(row.markets_traded) || toNumber(row.predictions) || 0
+
+  // Compute joinedAt from joinTimestamp or joinDate
+  let joinedAt = 0
+  if (row.joinTimestamp) {
+    joinedAt = toMsTimestamp(row.joinTimestamp)
+  } else if (row.joinDate && typeof row.joinDate === 'string') {
+    const parsed = new Date(row.joinDate).getTime()
+    if (Number.isFinite(parsed) && parsed > 0) joinedAt = parsed
+  }
+  const joinedDaysAgo = joinedAt > 0
+    ? Math.max(0, Math.floor((Date.now() - joinedAt) / (24 * 60 * 60 * 1000)))
+    : 0
+
   return {
     proxyWallet: row.proxyWallet,
     userUsername: row.userName,
@@ -226,10 +242,10 @@ function normalizeLeaderboardRow(row: RawLeaderboardRow): LeaderboardUser {
     rank: toNumber(row.rank),
     pnl: toNumber(row.pnl),
     volume: toNumber(row.vol),
-    predictionsCount: 0,
-    largestTrade: 0,
-    joinedAt: 0,
-    joinedDaysAgo: 0,
+    predictionsCount,
+    largestTrade: toNumber(row.largestPosition),
+    joinedAt,
+    joinedDaysAgo,
   }
 }
 
@@ -536,9 +552,10 @@ export class PolymarketAPI {
 
       return { markets, count }
     } catch (err) {
-      console.warn('[Polymarket API] getMarkets failed, using mock markets:', err)
-      const mockMarkets = MOCK_EVENTS.flatMap((e) => e.groupedMarkets)
-      return { markets: mockMarkets, count: mockMarkets.length }
+      // Honest failure: no fabricated markets. Callers get an empty set and can
+      // surface a "couldn't load" / empty state rather than fake data.
+      console.warn('[Polymarket API] getMarkets failed:', err)
+      return { markets: [], count: 0 }
     }
   }
 
@@ -581,8 +598,9 @@ export class PolymarketAPI {
 
       return { events, count }
     } catch (err) {
-      console.warn('[Polymarket API] getEvents failed, using mock events:', err)
-      return { events: MOCK_EVENTS, count: MOCK_EVENTS.length }
+      // Honest failure: no fabricated events.
+      console.warn('[Polymarket API] getEvents failed:', err)
+      return { events: [], count: 0 }
     }
   }
 
@@ -596,9 +614,8 @@ export class PolymarketAPI {
   async getEvent(idOrSlug: string): Promise<GammaEvent | null> {
     const bySlug = await this.getEvents({ slug: idOrSlug, limit: 1 })
     if (bySlug.events[0]) return bySlug.events[0]
-    // Check mock events as fallback
-    const mock = MOCK_EVENTS.find((e) => e.slug.toLowerCase().includes(idOrSlug.toLowerCase()) || idOrSlug.toLowerCase().includes(e.slug.toLowerCase()))
-    return mock ?? MOCK_EVENTS[0]
+    // Not found — return null (never a fabricated stand-in event).
+    return null
   }
 
   async search(query: string, limit = 10): Promise<unknown> {
@@ -607,7 +624,8 @@ export class PolymarketAPI {
       const url = buildUrl(API_ENDPOINTS.GAMMA_API, '/public-search', { query, limit })
       return await this.requestJson<unknown>(url)
     } catch {
-      return { events: MOCK_EVENTS, markets: MOCK_EVENTS.flatMap((e) => e.groupedMarkets) }
+      // Honest failure: no fabricated search hits.
+      return { events: [], markets: [] }
     }
   }
 
@@ -646,8 +664,9 @@ export class PolymarketAPI {
       cache.set(cacheKey, result, CACHE_TTL.POSITIONS ?? 2 * 60 * 1000)
       return result
     } catch (err) {
-      console.warn('[Polymarket API] getPositions failed, using mock positions:', err)
-      return getMockPositions(params.user)
+      // Honest failure: return no positions rather than fabricated ones.
+      console.warn('[Polymarket API] getPositions failed:', err)
+      return []
     }
   }
 
@@ -694,8 +713,10 @@ export class PolymarketAPI {
       cache.set(cacheKey, result, CACHE_TTL.TRADER_ACTIVITY ?? 3 * 60 * 1000)
       return result
     } catch (err) {
-      console.warn('[Polymarket API] getTrades failed, using mock trades:', err)
-      return getMockTrades(params.user)
+      // Honest failure: return no trades. Fabricated fills here would feed the
+      // live poller and open bogus paper positions, corrupting the track record.
+      console.warn('[Polymarket API] getTrades failed:', err)
+      return []
     }
   }
 
@@ -762,7 +783,7 @@ export class PolymarketAPI {
       cache.set(cacheKey, result, CACHE_TTL.TRADER_ACTIVITY ?? 3 * 60 * 1000)
       return result
     } catch {
-      return 5
+      return 0
     }
   }
 
@@ -795,11 +816,11 @@ export class PolymarketAPI {
 
       const payload = await this.requestJson<unknown>(url)
       const rows = normalizeArray<RawLeaderboardRow>(payload).map(normalizeLeaderboardRow)
-      if (rows.length > 0) return rows
-      return MOCK_LEADERBOARD_USERS
+      return rows
     } catch (err) {
-      console.warn('[Polymarket API] getLeaderboard failed, using mock leaderboard users:', err)
-      return MOCK_LEADERBOARD_USERS
+      // Honest failure: return no rows rather than fabricated leaderboard users.
+      console.warn('[Polymarket API] getLeaderboard failed:', err)
+      return []
     }
   }
 
@@ -851,20 +872,20 @@ export class PolymarketAPI {
   }
 
   async getPrice(tokenId: string): Promise<CLOBPrice> {
-    try {
-      await this.clobLimiter.wait()
-      const url = buildUrl(API_ENDPOINTS.CLOB_API, '/price', { token_id: tokenId })
-      const payload = await this.requestClobJson<Record<string, unknown>>(url)
-      return {
-        tokenId,
-        price: toNumber(payload.price, 0.5),
-        timestamp: toNumber(payload.timestamp, Date.now()),
-        bid: toNumber(payload.bid, NaN) || undefined,
-        ask: toNumber(payload.ask, NaN) || undefined,
-        midpoint: toNumber(payload.midpoint, NaN) || undefined,
-      }
-    } catch {
-      return { tokenId, price: 0.62, timestamp: Date.now() }
+    await this.clobLimiter.wait()
+    const url = buildUrl(API_ENDPOINTS.CLOB_API, '/price', { token_id: tokenId })
+    const payload = await this.requestClobJson<Record<string, unknown>>(url)
+    // NOTE: on failure we intentionally reject rather than return a fabricated
+    // price. The paper-trading ledger only accepts a mark when the fetcher
+    // resolves, so a throw leaves positions honestly unmarked instead of
+    // settling/marking them against a made-up number.
+    return {
+      tokenId,
+      price: toNumber(payload.price, 0.5),
+      timestamp: toNumber(payload.timestamp, Date.now()),
+      bid: toNumber(payload.bid, NaN) || undefined,
+      ask: toNumber(payload.ask, NaN) || undefined,
+      midpoint: toNumber(payload.midpoint, NaN) || undefined,
     }
   }
 
@@ -886,10 +907,6 @@ export class PolymarketAPI {
       const bids = rawBids.sort((a, b) => b.price - a.price).filter(l => l.size > 0)
       const asks = rawAsks.sort((a, b) => a.price - b.price).filter(l => l.size > 0)
 
-      if (bids.length === 0 && asks.length === 0) {
-        return getMockOrderBook(tokenId)
-      }
-
       return {
         tokenId,
         bids,
@@ -898,8 +915,10 @@ export class PolymarketAPI {
         conditionId: typeof payload.market === 'string' ? payload.market : undefined,
       }
     } catch (err) {
-      console.warn('[Polymarket API] getOrderBook failed, using mock orderbook:', err)
-      return getMockOrderBook(tokenId)
+      // Honest failure: an empty book (no fabricated bids/asks). Consumers already
+      // treat an empty book as "no liquidity / no data", so nothing invents depth.
+      console.warn('[Polymarket API] getOrderBook failed:', err)
+      return { tokenId, bids: [], asks: [], timestamp: Date.now() }
     }
   }
 
