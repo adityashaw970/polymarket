@@ -69,43 +69,129 @@ export function formatDaysAgo(days: number): string {
 // CALCULATION UTILITIES
 // ============================================================================
 
+/**
+ * Win rate for a prediction-market trader.
+ *
+ * Prediction markets have no "winning trade" in the spot-market sense — each
+ * outcome token resolves to $1 (you were right) or $0 (you were wrong), or you
+ * exit early by selling. So a market (keyed by conditionId) counts as a WIN
+ * when either:
+ *   1. the wallet received a positive, NON-ZERO redeem — it held the winning
+ *      outcome to resolution and claimed it (or the position resolved in its
+ *      favor and is still claimable, i.e. `redeemable`), or
+ *   2. the wallet SOLD and its sell proceeds in that market exceeded its buy
+ *      cost — a profit realized before resolution ("if user had sell, must be
+ *      in profit only with respect to buy").
+ *
+ * The denominator counts only SETTLED markets: a win, or a DECIDED loss
+ * (redeemed nothing and either sold the whole position out below cost, or held
+ * a resolved position that expired worthless). Markets whose position is still
+ * open and undecided are skipped so they neither help nor hurt the rate.
+ */
 export function calculateWinRate(
   trades: UserTrade[],
   redemptions: UserActivity[] = [],
-  openPositions: UserPosition[] = []
+  positions: UserPosition[] = []
 ): number {
-  const tradesByMarket = new Map<string, UserTrade[]>();
-  trades.forEach((t) => {
-    if (!tradesByMarket.has(t.marketId)) tradesByMarket.set(t.marketId, []);
-    tradesByMarket.get(t.marketId)!.push(t);
-  });
+  const WORTHLESS_USD = 0.01; // a resolved holding worth < 1c = expired loser
+  const now = Date.now();
 
-  const redeemedByMarket = new Map<string, number>();
-  redemptions.forEach((r) => {
-    redeemedByMarket.set(r.conditionId, (redeemedByMarket.get(r.conditionId) ?? 0) + r.cashChanged);
-  });
+  interface MarketAgg {
+    buyCost: number;
+    buyShares: number;
+    sellRevenue: number;
+    sellShares: number;
+    redeemRevenue: number; // sum of positive REDEEM cash-outs
+    hasPosition: boolean;
+    resolved: boolean; // every held position for this market has resolved
+    redeemable: boolean; // a resolved position is still claimable (pending win)
+    residualValue: number; // USD still held in this market's positions
+  }
 
-  const allMarkets = new Set([
-    ...tradesByMarket.keys(),
-    ...redeemedByMarket.keys(),
-  ]);
-  if (allMarkets.size === 0) return 0;
-
-  let winCount = 0;
-  let evaluatedMarkets = 0;
-  allMarkets.forEach((marketId) => {
-    const marketTrades = tradesByMarket.get(marketId) ?? [];
-    const buyCost = marketTrades.filter((t) => t.side === 'BUY').reduce((sum, t) => sum + t.totalCost, 0);
-    const sellRevenue = marketTrades.filter((t) => t.side === 'SELL').reduce((sum, t) => sum + t.totalCost, 0);
-    const redeemRevenue = redeemedByMarket.get(marketId) ?? 0;
-
-    if (redeemRevenue > 0 || sellRevenue > buyCost * 0.1) {
-      evaluatedMarkets++;
-      if (sellRevenue + redeemRevenue > buyCost) winCount++;
+  const markets = new Map<string, MarketAgg>();
+  const ensure = (conditionId: string): MarketAgg => {
+    let m = markets.get(conditionId);
+    if (!m) {
+      m = {
+        buyCost: 0,
+        buyShares: 0,
+        sellRevenue: 0,
+        sellShares: 0,
+        redeemRevenue: 0,
+        hasPosition: false,
+        resolved: false,
+        redeemable: false,
+        residualValue: 0,
+      };
+      markets.set(conditionId, m);
     }
-  });
+    return m;
+  };
 
-  return evaluatedMarkets > 0 ? winCount / evaluatedMarkets : 0;
+  for (const t of trades) {
+    if (!t.conditionId) continue;
+    const m = ensure(t.conditionId);
+    if (t.side === 'BUY') {
+      m.buyCost += t.totalCost;
+      m.buyShares += t.sharesTraded;
+    } else {
+      m.sellRevenue += t.totalCost;
+      m.sellShares += t.sharesTraded;
+    }
+  }
+
+  // Only positive, non-zero REDEEM cash-outs count — you can never redeem the
+  // losing side of a market, so a positive redeem is a proven correct call.
+  for (const r of redemptions) {
+    if (!r.conditionId || r.type !== 'REDEEM' || r.cashChanged <= 0) continue;
+    ensure(r.conditionId).redeemRevenue += r.cashChanged;
+  }
+
+  // Fold in live position state so a decided loss can be told from an open bet.
+  const posByMarket = new Map<string, UserPosition[]>();
+  for (const p of positions) {
+    if (!p.conditionId) continue;
+    if (!posByMarket.has(p.conditionId)) posByMarket.set(p.conditionId, []);
+    posByMarket.get(p.conditionId)!.push(p);
+  }
+  for (const [conditionId, posList] of posByMarket) {
+    const m = ensure(conditionId);
+    m.hasPosition = true;
+    m.redeemable = posList.some((p) => p.redeemable);
+    m.residualValue = posList.reduce((sum, p) => sum + (p.currentValue || 0), 0);
+    m.resolved = posList.every((p) => {
+      const rt = Date.parse(p.resolveTime);
+      return Number.isFinite(rt) && rt > 0 && rt <= now;
+    });
+  }
+
+  if (markets.size === 0) return 0;
+
+  let wins = 0;
+  let settled = 0;
+  for (const m of markets.values()) {
+    const claimedWin = m.redeemRevenue > 0;
+    const soldInProfit = m.sellShares > 0 && m.buyCost > 0 && m.sellRevenue > m.buyCost;
+    const pendingClaimWin = m.resolved && m.redeemable; // resolved in their favor, not yet redeemed
+    const isWin = claimedWin || soldInProfit || pendingClaimWin;
+
+    // Decided loss: nothing positive redeemed/claimable, and either they exited
+    // the whole position below cost, or a resolved position expired worthless.
+    const soldOutAtLoss =
+      m.buyShares > 0 && m.sellShares >= m.buyShares * 0.999 && m.sellRevenue <= m.buyCost;
+    const expiredWorthless = m.resolved && !m.redeemable && m.residualValue < WORTHLESS_USD;
+    const isDecidedLoss = !isWin && (soldOutAtLoss || expiredWorthless);
+
+    if (isWin) {
+      wins++;
+      settled++;
+    } else if (isDecidedLoss) {
+      settled++;
+    }
+    // else: open / undecided market — skip (neither win nor settled)
+  }
+
+  return settled > 0 ? wins / settled : 0;
 }
 
 export function calculateProfitPerPrediction(pnl: number, predictionsCount: number): number {

@@ -15,6 +15,7 @@ import {
   LeaderboardUser,
   MarketHolder,
   OrderBook,
+  PnLPoint,
   PriceLevel,
   UserActivity,
   UserPosition,
@@ -123,6 +124,32 @@ type RawHolderBucket = {
     asset?: string
     bio?: string
   }>
+}
+
+/**
+ * Thrown when an upstream returns HTTP 429 (including Cloudflare's Error 1015
+ * "You are being rate limited"). Distinct from a generic request failure so
+ * callers can pause/retry a wallet later instead of treating it as "no data".
+ */
+export class RateLimitError extends Error {
+  readonly status = 429
+  /** Suggested wait before retrying, in ms, if the server sent Retry-After. */
+  readonly retryAfterMs?: number
+  constructor(url: string, retryAfterMs?: number) {
+    super(`Rate limited (429) for ${url}`)
+    this.name = 'RateLimitError'
+    this.retryAfterMs = retryAfterMs
+  }
+}
+
+/** Parse an HTTP Retry-After header (delta-seconds or HTTP-date) into ms. */
+function parseRetryAfter(header: string | null): number | undefined {
+  if (!header) return undefined
+  const secs = Number(header)
+  if (Number.isFinite(secs)) return Math.max(0, secs * 1000)
+  const date = Date.parse(header)
+  if (Number.isFinite(date)) return Math.max(0, date - Date.now())
+  return undefined
 }
 
 class RateLimiter {
@@ -419,11 +446,25 @@ export class PolymarketAPI {
   private readonly dataLimiter = new RateLimiter(RATE_LIMITS.DATA_API_GENERAL)
   private readonly clobLimiter = new RateLimiter(RATE_LIMITS.CLOB_API_GENERAL)
 
+  // user-pnl-api.polymarket.com is a SEPARATE Cloudflare-fronted host with a
+  // much stricter limit than the Data API — bursting it returns Error 1015.
+  // Instead of a token bucket (which permits a big instantaneous burst), we
+  // serialize user-pnl requests behind a promise chain and space them by a
+  // fixed minimum gap, so no more than ~1 request starts per gap. On a 429 we
+  // additionally cool the whole host down for a while.
+  private readonly USER_PNL_MIN_GAP_MS = 200 // ~5 requests/sec, no bursts
+  private readonly USER_PNL_COOLDOWN_MS = 15_000 // pause the host after a 1015
+  private userPnlChain: Promise<void> = Promise.resolve()
+  private lastUserPnlAt = 0
+  private userPnlCooldownUntil = 0
+
   private async requestJson<T>(url: string, init?: RequestInit, retries = 3): Promise<T> {
     let lastError: Error | null = null
     for (let i = 0; i < retries; i++) {
       const controller = new AbortController()
       const timeoutId = setTimeout(() => controller.abort(), 8_000)
+      let retryAfterMs: number | undefined
+      let fatalClientError = false
       try {
         const response = await fetch(url, {
           ...init,
@@ -440,12 +481,17 @@ export class PolymarketAPI {
         }
         let body = ''
         try { body = await response.text() } catch { /* ignore */ }
-        
-        // If it's a client error (except 429), throw immediately and don't retry
-        if (response.status >= 400 && response.status < 500 && response.status !== 429) {
-          throw new Error(`Request failed (${response.status}) for ${url}${body ? `: ${body.slice(0, 200)}` : ''}`)
+
+        // 429 is retryable (honor Retry-After below); other 4xx won't change on
+        // retry, so fail fast. 5xx falls through to the exponential backoff.
+        if (response.status === 429) {
+          retryAfterMs = parseRetryAfter(response.headers.get('retry-after'))
+          lastError = new RateLimitError(url, retryAfterMs)
+        } else {
+          lastError = new Error(`Request failed (${response.status}) for ${url}${body ? `: ${body.slice(0, 200)}` : ''}`)
+          // Non-429 client errors won't change on retry — fail fast.
+          if (response.status >= 400 && response.status < 500) fatalClientError = true
         }
-        lastError = new Error(`Request failed (${response.status}) for ${url}${body ? `: ${body.slice(0, 200)}` : ''}`)
       } catch (err) {
         clearTimeout(timeoutId)
         if (err instanceof Error && err.name === 'AbortError') {
@@ -454,8 +500,12 @@ export class PolymarketAPI {
           lastError = err instanceof Error ? err : new Error(String(err))
         }
       }
+      if (fatalClientError) break
       if (i < retries - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 200 * Math.pow(2, i)))
+        // Honor Retry-After when the server sends it (capped), else exponential backoff.
+        const backoff = 300 * Math.pow(2, i)
+        const wait = Math.min(2_000, Math.max(backoff, retryAfterMs ?? 0))
+        await new Promise((resolve) => setTimeout(resolve, wait))
       }
     }
     throw lastError || new Error(`Request failed for ${url}`)
@@ -1010,6 +1060,88 @@ export class PolymarketAPI {
       ask: undefined,
       midpoint: undefined,
     }))
+  }
+
+  /**
+   * Serialize user-pnl requests behind a promise chain and space successive
+   * grants by USER_PNL_MIN_GAP_MS. Concurrent callers queue fairly instead of
+   * firing a simultaneous burst that trips Cloudflare's Error 1015.
+   */
+  private async userPnlThrottle(): Promise<void> {
+    const prior = this.userPnlChain
+    let release!: () => void
+    this.userPnlChain = new Promise<void>((r) => (release = r))
+    await prior
+    const now = Date.now()
+    const wait = this.lastUserPnlAt + this.USER_PNL_MIN_GAP_MS - now
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait))
+    this.lastUserPnlAt = Date.now()
+    release()
+  }
+
+  /**
+   * Fetch a wallet's REAL cumulative P&L time-series — the exact profit/loss
+   * graph shown on their Polymarket profile. Points are { t: ms, p: usdPnl }
+   * sorted oldest→newest. `interval=all` + `fidelity=1d` returns the full daily
+   * history. Honest failure: an empty series (never a fabricated curve).
+   */
+  async getUserPnLSeries(params: {
+    user: string
+    interval?: 'all' | '1d' | '1w' | '1m' | 'max'
+    fidelity?: '1d' | '1h' | number
+  }): Promise<PnLPoint[]> {
+    if (!isValidWallet(params.user)) {
+      throw new Error('Invalid wallet address')
+    }
+
+    const interval = params.interval ?? 'all'
+    const fidelity = params.fidelity ?? '1d'
+    const cacheKey = `user-pnl:${params.user}:${interval}:${fidelity}`
+    const cached = cache.get<PnLPoint[]>(cacheKey)
+    if (cached) return cached
+
+    // If the user-pnl host recently returned a 1015, don't touch the network:
+    // throw so an incremental scan PAUSES (and retries this wallet later)
+    // instead of treating it as "no data" and permanently skipping past it.
+    if (Date.now() < this.userPnlCooldownUntil) {
+      throw new RateLimitError(API_ENDPOINTS.USER_PNL_API)
+    }
+
+    try {
+      await this.userPnlThrottle()
+      const url = buildUrl(API_ENDPOINTS.USER_PNL_API, '/user-pnl', {
+        user_address: params.user,
+        interval,
+        fidelity,
+      })
+      // Fail fast on 429 (retries=1): the 15s host cooldown in the catch below
+      // is this host's backoff, so a single 1015 pauses the whole host at once
+      // instead of burning per-request retries during a sustained rate limit.
+      const payload = await this.requestJson<unknown>(url, undefined, 1)
+      // Response shape: [{ t: unixSeconds, p: cumulativePnlUsd }, ...]
+      const points = normalizeArray<Record<string, unknown>>(payload)
+        .map((item) => ({
+          t: toMsTimestamp(item.t ?? item.timestamp),
+          p: toNumber(item.p ?? item.pnl),
+        }))
+        .filter((pt) => pt.t > 0)
+        .sort((a, b) => a.t - b.t)
+      cache.set(cacheKey, points, CACHE_TTL.MARKET_DATA ?? 5 * 60 * 1000)
+      return points
+    } catch (err) {
+      if (err instanceof RateLimitError) {
+        // Cool the entire user-pnl host down and propagate, so a scan pauses
+        // rather than skipping this wallet. (trader-detail catches → empty spark.)
+        this.userPnlCooldownUntil = Date.now() + this.USER_PNL_COOLDOWN_MS
+        console.warn(
+          `[Polymarket API] user-pnl rate limited (1015) — cooling down ${this.USER_PNL_COOLDOWN_MS}ms`,
+        )
+        throw err
+      }
+      // Honest failure: no fabricated P&L curve. Callers surface an empty state.
+      console.warn('[Polymarket API] getUserPnLSeries failed:', err)
+      return []
+    }
   }
 
   async getMidpoint(tokenId: string): Promise<number> {

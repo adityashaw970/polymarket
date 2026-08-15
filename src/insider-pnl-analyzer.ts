@@ -15,88 +15,10 @@
 // Compare: a lucky gambler's curve is jagged/random, a market maker's is flat
 // with small steady gains, and an insider's is a smooth upward curve.
 
-import type { LeaderboardUser, UserPosition, UserTrade } from './types'
+import type { PnLPoint } from './types'
 
 // ============================================================================
-// TYPES
-// ============================================================================
-
-export interface PnLCurveMetrics {
-  /** What % of time windows show positive cumulative movement (0-1). Insider: >0.75 */
-  monotonicity: number
-  /** Largest peak-to-trough decline as fraction of peak PnL (0-1). Insider: <0.10 */
-  maxDrawdown: number
-  /** Return-to-volatility ratio. Insider: >2.0 */
-  sharpeRatio: number
-  /** Win rate across ALL trades (0-1). Insider: >0.80 */
-  winRate: number
-  /** Are profits spread across many bets (0-1) or concentrated in one? Insider: >0.70 */
-  profitDistribution: number
-  /** How smoothly does the P&L curve rise? Low std of returns / mean. Insider: >0.70 */
-  curveSmooth: number
-  /** How fast did they ramp to current PnL? USD per day active. */
-  rampSpeed: number
-  /** Total trades analyzed */
-  tradeCount: number
-  /** Total PnL observed from trade history */
-  totalPnl: number
-}
-
-export interface InsiderCurveScore {
-  /** Overall insider confidence score (0-100) */
-  score: number
-  /** Grade label */
-  grade: 'DEFINITE_INSIDER' | 'LIKELY_INSIDER' | 'POSSIBLE_EDGE' | 'INCONCLUSIVE' | 'NORMAL'
-  /** The individual metrics */
-  metrics: PnLCurveMetrics
-  /** Human-readable reasons why this wallet scored high/low */
-  reasons: string[]
-}
-
-export interface IdentifiedInsider {
-  /** Wallet address */
-  wallet: string
-  /** Display name from profile/leaderboard */
-  displayName?: string
-  /** Profile image URL */
-  profileImage?: string
-  /** Leaderboard PnL */
-  pnl: number
-  /** Leaderboard volume */
-  volume: number
-  /** Number of predictions on leaderboard */
-  predictions: number
-  /** Win rate from leaderboard */
-  winRate: number
-  /** Days since joined */
-  joinedDaysAgo: number
-  /** The curve analysis score and metrics */
-  curveAnalysis: InsiderCurveScore
-  /** Their current LIVE positions on Polymarket */
-  livePositions: LiveInsiderPosition[]
-  /** Whether live position fetch failed */
-  livePositionsError: boolean
-  /** When this analysis was computed */
-  analyzedAt: number
-}
-
-export interface LiveInsiderPosition {
-  conditionId: string
-  marketTitle: string
-  outcome: string
-  side: 'BUY' | 'SELL'
-  size: number
-  avgPrice: number
-  curPrice: number
-  currentValue: number
-  cashPnl: number
-  percentPnl: number
-  /** How recently was this position opened/modified */
-  isRecent: boolean
-}
-
-// ============================================================================
-// CURVE ANALYSIS ALGORITHM
+// SHARED HELPERS
 // ============================================================================
 
 function clamp01(v: number): number {
@@ -104,355 +26,319 @@ function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v))
 }
 
-/**
- * Build a cumulative P&L series from a list of trades (must be sorted
- * chronologically, oldest first). Each trade contributes its net cash
- * impact: BUY = -totalCost, SELL = +totalCost. We use price-at-close
- * approximation — the realized P&L from the trade cost vs. what it's
- * worth at the trade price. For a simpler model we track cumulative
- * totalCost weighted by side.
- */
-function buildCumulativePnL(trades: UserTrade[]): number[] {
-  if (trades.length === 0) return []
+// ============================================================================
+// REAL P&L GRAPH ANALYSIS
+// ============================================================================
+// These functions analyze the *actual* cumulative-P&L time series that
+// Polymarket renders as the profit/loss graph on every profile
+// (GET user-pnl?user_address=...&interval=all&fidelity=1d -> PnLPoint[]).
+//
+// This is what a human means by "you can tell an insider from their graph":
+//   • the curve is positive nearly the whole time (little/no red)
+//   • it climbs at a steep, sustained angle (not a flat market-maker line)
+//   • it almost never draws down hard (no big cliffs)
+//   • the climb is *straight* — high R² — not a couple of lucky jumps
+// We measure exactly those properties and score them.
 
-  // Group trades by conditionId+outcome to track per-market P&L
-  // Simplified: use totalCost * (side factor) as the running contribution
-  const curve: number[] = []
-  let cumPnl = 0
-
-  for (const trade of trades) {
-    // BUY: spending money (-cost), SELL: receiving money (+cost * price factor)
-    // For prediction markets: BUY at price p means you pay p per share.
-    // If the outcome wins, each share pays $1. So expected profit = (1-p) * shares.
-    // We approximate per-trade P&L as:
-    //   BUY: potential profit = shares * (1 - price) * estimated_win_prob
-    //   SELL: realized = totalCost (you got your money)
-    // Simpler approach: track net cash flow direction
-    if (trade.side === 'SELL') {
-      // Selling = taking profit / cutting loss
-      cumPnl += trade.totalCost
-    } else {
-      // Buying = deploying capital
-      cumPnl -= trade.totalCost
-    }
-    curve.push(cumPnl)
-  }
-
-  return curve
+export interface RealPnLMetrics {
+  /** Number of samples in the P&L series */
+  points: number
+  /** Calendar days spanned by the series */
+  daysActive: number
+  /** Current cumulative P&L (last sample) in USD */
+  netPnl: number
+  /** Highest cumulative P&L ever reached (USD) */
+  peakPnl: number
+  /** Lowest cumulative P&L ever reached (USD) — negative if they went red */
+  troughPnl: number
+  /** Fraction of samples where cumulative P&L was >= 0 (0-1). Insider: >0.9 */
+  positiveRatio: number
+  /** Largest peak-to-trough decline as a fraction of the running peak (0-1). Insider: <0.10 */
+  maxDrawdown: number
+  /** Same drawdown expressed in USD */
+  maxDrawdownUsd: number
+  /** How deep the curve ever went below zero, as a fraction of peak (0 = never red) */
+  belowZeroDepth: number
+  /** Fraction of time windows where the curve rose (0-1). Insider: >0.8 */
+  monotonicity: number
+  /** Ordinary-least-squares slope of the real curve, USD per day */
+  slopePerDay: number
+  /** Steepness of the climb in *normalized* space, degrees 0-90. Insider: high */
+  slopeAngleDeg: number
+  /** R^2 of the straight-line fit (0-1) — how straight/consistent the climb is */
+  upSlopeConsistency: number
+  /** Slope over roughly the last two weeks, USD per day (are they still climbing?) */
+  recentSlopePerDay: number
+  /** netPnl / daysActive — average $/day accumulation */
+  rampSpeed: number
 }
 
-/**
- * Compute the monotonicity of a P&L curve — what fraction of successive
- * windows show the curve going up. A value of 1.0 means the curve only
- * ever went up; 0.5 means random walk; >0.75 is insider-like.
- */
-function computeMonotonicity(curve: number[]): number {
-  if (curve.length < 3) return 0.5
+export interface RealCurveScore {
+  /** 0-100 confidence that this graph has an insider/edge shape */
+  score: number
+  grade: 'DEFINITE_INSIDER' | 'LIKELY_INSIDER' | 'POSSIBLE_EDGE' | 'INCONCLUSIVE' | 'NORMAL'
+  metrics: RealPnLMetrics
+  reasons: string[]
+}
 
-  // Use windows of ~5% of the curve length (min 2, max 20)
-  const windowSize = Math.max(2, Math.min(20, Math.floor(curve.length * 0.05)))
+/** Ordinary least-squares fit. Returns slope, intercept and R^2. */
+function linregress(xs: number[], ys: number[]): { slope: number; intercept: number; r2: number } {
+  const n = xs.length
+  if (n < 2) return { slope: 0, intercept: ys[0] ?? 0, r2: 0 }
+
+  let sumX = 0
+  let sumY = 0
+  for (let i = 0; i < n; i++) {
+    sumX += xs[i]
+    sumY += ys[i]
+  }
+  const meanX = sumX / n
+  const meanY = sumY / n
+
+  let sxx = 0
+  let sxy = 0
+  let syy = 0
+  for (let i = 0; i < n; i++) {
+    const dx = xs[i] - meanX
+    const dy = ys[i] - meanY
+    sxx += dx * dx
+    sxy += dx * dy
+    syy += dy * dy
+  }
+
+  if (sxx <= 0) return { slope: 0, intercept: meanY, r2: 0 }
+
+  const slope = sxy / sxx
+  const intercept = meanY - slope * meanX
+  // R^2 = (explained variance) / (total variance)
+  const r2 = syy > 0 ? clamp01((sxy * sxy) / (sxx * syy)) : 0
+  return { slope, intercept, r2 }
+}
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000
+
+/**
+ * Analyze the shape of a wallet's REAL cumulative-P&L graph.
+ * `series` must be the raw PnLPoint[] from getUserPnLSeries (t in ms, p in USD);
+ * it is sorted defensively here.
+ */
+export function analyzeRealPnLCurve(series: PnLPoint[]): RealPnLMetrics {
+  const pts = [...series].filter(p => Number.isFinite(p.t) && Number.isFinite(p.p) && p.t > 0)
+    .sort((a, b) => a.t - b.t)
+
+  const empty: RealPnLMetrics = {
+    points: 0,
+    daysActive: 0,
+    netPnl: 0,
+    peakPnl: 0,
+    troughPnl: 0,
+    positiveRatio: 0,
+    maxDrawdown: 1,
+    maxDrawdownUsd: 0,
+    belowZeroDepth: 0,
+    monotonicity: 0,
+    slopePerDay: 0,
+    slopeAngleDeg: 0,
+    upSlopeConsistency: 0,
+    recentSlopePerDay: 0,
+    rampSpeed: 0,
+  }
+  if (pts.length < 2) {
+    if (pts.length === 1) empty.netPnl = pts[0].p
+    return empty
+  }
+
+  const first = pts[0]
+  const last = pts[pts.length - 1]
+  const daysActive = Math.max(1 / 24, (last.t - first.t) / MS_PER_DAY)
+
+  const netPnl = last.p
+  let peakPnl = pts[0].p
+  let troughPnl = pts[0].p
+  let positiveCount = 0
+  for (const pt of pts) {
+    if (pt.p > peakPnl) peakPnl = pt.p
+    if (pt.p < troughPnl) troughPnl = pt.p
+    if (pt.p >= 0) positiveCount++
+  }
+  const positiveRatio = positiveCount / pts.length
+
+  // Max drawdown against the running peak.
+  let runningPeak = pts[0].p
+  let maxDrawdownUsd = 0
+  for (const pt of pts) {
+    if (pt.p > runningPeak) runningPeak = pt.p
+    const dd = runningPeak - pt.p
+    if (dd > maxDrawdownUsd) maxDrawdownUsd = dd
+  }
+  const maxDrawdown = peakPnl > 0 ? clamp01(maxDrawdownUsd / peakPnl) : 1
+  const belowZeroDepth = troughPnl < 0 ? clamp01(-troughPnl / Math.max(peakPnl, 1)) : 0
+
+  // Monotonicity — fraction of evenly spaced windows that closed higher.
+  const windowSize = Math.max(1, Math.min(20, Math.floor(pts.length * 0.05)))
   let ups = 0
-  let total = 0
+  let windows = 0
+  for (let i = windowSize; i < pts.length; i += windowSize) {
+    if (pts[i].p > pts[i - windowSize].p) ups++
+    windows++
+  }
+  const monotonicity = windows > 0 ? ups / windows : (last.p > first.p ? 1 : 0)
 
-  for (let i = windowSize; i < curve.length; i += windowSize) {
-    const prev = curve[i - windowSize]
-    const cur = curve[i]
-    if (cur > prev) ups++
-    total++
+  // Real-units slope + straightness (R^2), fit over days-since-start.
+  const daysAxis = pts.map(p => (p.t - first.t) / MS_PER_DAY)
+  const pnlAxis = pts.map(p => p.p)
+  const fit = linregress(daysAxis, pnlAxis)
+  const slopePerDay = fit.slope
+  const upSlopeConsistency = fit.r2
+
+  // Normalized steepness: x in [0,1] across the span, y in [0,1] against peak.
+  const peakForNorm = Math.max(peakPnl, 1)
+  const xNorm = daysAxis.map(d => d / daysActive)
+  const yNorm = pnlAxis.map(p => p / peakForNorm)
+  const normFit = linregress(xNorm, yNorm)
+  const slopeAngleDeg = Math.max(0, Math.min(90, (Math.atan(normFit.slope) * 180) / Math.PI))
+
+  // Recent slope — last ~14 days of samples.
+  const recentCutoff = last.t - 14 * MS_PER_DAY
+  const recentIdx: number[] = []
+  for (let i = 0; i < pts.length; i++) if (pts[i].t >= recentCutoff) recentIdx.push(i)
+  let recentSlopePerDay = slopePerDay
+  if (recentIdx.length >= 2) {
+    const rx = recentIdx.map(i => daysAxis[i])
+    const ry = recentIdx.map(i => pnlAxis[i])
+    recentSlopePerDay = linregress(rx, ry).slope
   }
 
-  return total > 0 ? ups / total : 0.5
-}
-
-/**
- * Compute maximum drawdown — the largest peak-to-trough decline as a
- * fraction of the peak. A low drawdown (<0.10) means the wallet almost
- * never experiences significant losses. Uses the cumulative P&L curve.
- */
-function computeMaxDrawdown(curve: number[]): number {
-  if (curve.length < 2) return 0
-
-  let peak = curve[0]
-  let maxDD = 0
-
-  for (let i = 1; i < curve.length; i++) {
-    if (curve[i] > peak) peak = curve[i]
-    if (peak > 0) {
-      const dd = (peak - curve[i]) / peak
-      if (dd > maxDD) maxDD = dd
-    }
-  }
-
-  return clamp01(maxDD)
-}
-
-/**
- * Compute a Sharpe-like ratio from trade-level returns. We compute the
- * mean return per trade and divide by the standard deviation. A ratio
- * above 2.0 indicates very consistent profitability.
- */
-function computeSharpeRatio(trades: UserTrade[]): number {
-  if (trades.length < 5) return 0
-
-  // Per-trade "return" = totalCost for sells (profit), -totalCost for buys (cost)
-  const returns = trades.map(t => t.side === 'SELL' ? t.totalCost : -t.totalCost)
-  const mean = returns.reduce((a, b) => a + b, 0) / returns.length
-  const variance = returns.reduce((a, b) => a + (b - mean) ** 2, 0) / (returns.length - 1)
-  const std = Math.sqrt(variance)
-
-  if (std <= 0) return mean > 0 ? 5 : 0
-  return mean / std
-}
-
-/**
- * Compute win rate from trades. A "win" is a SELL at a price higher than
- * the average buy price for that market, or simply having >80% sells be
- * profitable. We use a simplified approach: group by conditionId and check
- * if total sells exceed total buys (net positive).
- */
-function computeWinRate(trades: UserTrade[]): number {
-  if (trades.length < 3) return 0
-
-  // Group by conditionId
-  const byMarket = new Map<string, { buyCost: number; sellRevenue: number }>()
-  for (const t of trades) {
-    const key = t.conditionId
-    if (!byMarket.has(key)) byMarket.set(key, { buyCost: 0, sellRevenue: 0 })
-    const entry = byMarket.get(key)!
-    if (t.side === 'BUY') entry.buyCost += t.totalCost
-    else entry.sellRevenue += t.totalCost
-  }
-
-  // Markets where the trader made money
-  let wins = 0
-  let total = 0
-  for (const [, entry] of byMarket) {
-    // Only count markets where they both bought and sold (resolved positions)
-    if (entry.buyCost > 0 && entry.sellRevenue > 0) {
-      total++
-      if (entry.sellRevenue > entry.buyCost) wins++
-    }
-  }
-
-  return total > 0 ? wins / total : 0
-}
-
-/**
- * Compute how distributed the profits are. A score near 1.0 means profits
- * come from many different markets. Near 0.0 means one lucky hit.
- */
-function computeProfitDistribution(trades: UserTrade[]): number {
-  if (trades.length < 5) return 0
-
-  // Group profit by market
-  const profitByMarket = new Map<string, number>()
-  for (const t of trades) {
-    const key = t.conditionId
-    const current = profitByMarket.get(key) ?? 0
-    profitByMarket.set(key, current + (t.side === 'SELL' ? t.totalCost : -t.totalCost))
-  }
-
-  const profits = [...profitByMarket.values()].filter(p => p > 0)
-  if (profits.length === 0) return 0
-
-  const totalProfit = profits.reduce((a, b) => a + b, 0)
-  if (totalProfit <= 0) return 0
-
-  // Herfindahl-Hirschman Index (HHI) — lower = more distributed
-  const hhi = profits.reduce((sum, p) => sum + (p / totalProfit) ** 2, 0)
-  // HHI = 1.0 means all profit from one market, 1/n means perfectly distributed
-  // Convert: 1 - HHI gives us 0 (concentrated) to ~1 (distributed)
-  return clamp01(1 - hhi)
-}
-
-/**
- * Curve smoothness — how steady is the upward movement? We compute the
- * coefficient of variation of the first differences (daily returns).
- * A smooth curve has low CV (consistent returns), a jagged one has high CV.
- */
-function computeCurveSmoothness(curve: number[]): number {
-  if (curve.length < 5) return 0
-
-  // First differences (returns between successive points)
-  const diffs: number[] = []
-  const step = Math.max(1, Math.floor(curve.length / 50)) // Sample ~50 points
-  for (let i = step; i < curve.length; i += step) {
-    diffs.push(curve[i] - curve[i - step])
-  }
-
-  if (diffs.length < 3) return 0
-
-  const mean = diffs.reduce((a, b) => a + b, 0) / diffs.length
-  if (mean <= 0) return 0 // Downward curve = not smooth in the way we care about
-
-  const std = Math.sqrt(diffs.reduce((a, b) => a + (b - mean) ** 2, 0) / (diffs.length - 1))
-  const cv = std / Math.abs(mean) // Coefficient of variation
-
-  // CV of 0 = perfectly smooth, CV of 3+ = very noisy
-  // Map: cv=0 -> 1.0, cv=3 -> 0.0
-  return clamp01(1 - cv / 3)
-}
-
-/**
- * Full P&L curve analysis for a wallet's trade history.
- */
-export function analyzePnLCurve(
-  trades: UserTrade[],
-  leaderboardPnl: number,
-  joinedDaysAgo: number,
-): PnLCurveMetrics {
-  // Sort oldest first
-  const sorted = [...trades].sort((a, b) => a.timestamp - b.timestamp)
-  const curve = buildCumulativePnL(sorted)
-
-  const monotonicity = computeMonotonicity(curve)
-  const maxDrawdown = computeMaxDrawdown(curve)
-  const sharpeRatio = computeSharpeRatio(sorted)
-  const winRate = computeWinRate(sorted)
-  const profitDistribution = computeProfitDistribution(sorted)
-  const curveSmooth = computeCurveSmoothness(curve)
-  const rampSpeed = joinedDaysAgo > 0 ? leaderboardPnl / joinedDaysAgo
-    : sorted.length > 1
-      ? (() => {
-          // Estimate days from trade history when joinedDaysAgo is missing
-          const timestamps = sorted.map(t => t.timestamp).filter(t => t > 0)
-          if (timestamps.length < 2) return 0
-          const span = Math.max(timestamps[timestamps.length - 1], ...timestamps) - Math.min(timestamps[0], ...timestamps)
-          const days = Math.max(1, span / (24 * 60 * 60 * 1000))
-          return leaderboardPnl / days
-        })()
-      : 0
+  const rampSpeed = netPnl / daysActive
 
   return {
-    monotonicity,
+    points: pts.length,
+    daysActive,
+    netPnl,
+    peakPnl,
+    troughPnl,
+    positiveRatio,
     maxDrawdown,
-    sharpeRatio,
-    winRate,
-    profitDistribution,
-    curveSmooth,
+    maxDrawdownUsd,
+    belowZeroDepth,
+    monotonicity,
+    slopePerDay,
+    slopeAngleDeg,
+    upSlopeConsistency,
+    recentSlopePerDay,
     rampSpeed,
-    tradeCount: trades.length,
-    totalPnl: leaderboardPnl,
   }
 }
 
-// ============================================================================
-// SCORING
-// ============================================================================
-
-const CURVE_WEIGHTS = {
-  MONOTONICITY: 0.20,   // Curve goes up consistently
-  MAX_DRAWDOWN: 0.20,   // Never loses big
-  WIN_RATE: 0.20,        // Wins most predictions
-  SHARPE: 0.15,          // Consistent returns
-  DISTRIBUTION: 0.10,   // Not one lucky bet
-  SMOOTHNESS: 0.15,     // Smooth upward trajectory
+// Weights for the real-graph score. Positive-only + steep slope are what the
+// user explicitly asked to rank on, so they carry the most weight.
+const REAL_CURVE_WEIGHTS = {
+  POSITIVE: 0.25, // curve stays in the green
+  DRAWDOWN: 0.20, // never craters
+  SLOPE: 0.25, // steep, not flat
+  MONO: 0.15, // keeps climbing
+  CONSISTENCY: 0.15, // straight line, not two lucky jumps
 } as const
 
-/**
- * Score a wallet's P&L curve for insider-like characteristics.
- * Returns a 0-100 score and a grade.
- */
-export function scoreInsiderCurve(
-  metrics: PnLCurveMetrics,
-  leaderboardWinRate?: number,
-): InsiderCurveScore {
-  // Use leaderboard win rate if available (more accurate than trade-derived)
-  const effectiveWinRate = leaderboardWinRate ?? metrics.winRate
-
-  // Individual component scores (each 0-100)
-  // Monotonicity: 0.5 = random = 0, 0.75 = good = 50, 0.9+ = insider = 100
-  const monoScore = Math.min(100, Math.max(0, (metrics.monotonicity - 0.5) / 0.4 * 100))
-
-  // Max drawdown: 0 = perfect = 100, 0.05 = good = 70, 0.20 = bad = 20, 0.50+ = 0
-  const ddScore = Math.min(100, Math.max(0, (1 - metrics.maxDrawdown / 0.30) * 100))
-
-  // Win rate: 0.5 = normal = 0, 0.7 = good = 50, 0.85+ = insider = 100
-  const wrScore = Math.min(100, Math.max(0, (effectiveWinRate - 0.5) / 0.4 * 100))
-
-  // Sharpe: 0 = bad, 1 = ok = 50, 3+ = excellent = 100
-  const sharpeScore = Math.min(100, Math.max(0, metrics.sharpeRatio / 3 * 100))
-
-  // Distribution: 0 = all in one bet = 0, 0.5 = moderate = 50, 0.8+ = 100
-  const distScore = Math.min(100, Math.max(0, metrics.profitDistribution / 0.8 * 100))
-
-  // Smoothness: already 0-1, just scale to 0-100
-  const smoothScore = metrics.curveSmooth * 100
-
-  // Weighted composite
-  const composite =
-    monoScore * CURVE_WEIGHTS.MONOTONICITY +
-    ddScore * CURVE_WEIGHTS.MAX_DRAWDOWN +
-    wrScore * CURVE_WEIGHTS.WIN_RATE +
-    sharpeScore * CURVE_WEIGHTS.SHARPE +
-    distScore * CURVE_WEIGHTS.DISTRIBUTION +
-    smoothScore * CURVE_WEIGHTS.SMOOTHNESS
-
-  // Bonuses for extreme insider signals
-  let bonus = 0
-  if (effectiveWinRate > 0.90 && metrics.tradeCount > 50) bonus += 10
-  if (effectiveWinRate > 0.85 && metrics.maxDrawdown < 0.05 && metrics.tradeCount > 30) bonus += 10
-  if (metrics.rampSpeed > 5000) bonus += 5 // >$5K per day
-
-  // Penalties — reduced to avoid filtering out concentrated traders
-  let penalty = 0
-  if (metrics.tradeCount < 5) penalty += 20 // Not enough data
-  else if (metrics.tradeCount < 10) penalty += 10
-  if (metrics.totalPnl < 500) penalty += 10 // Too small to matter
-
-  const finalScore = Math.min(100, Math.max(0, Math.round(composite + bonus - penalty)))
-
-  // Grade
-  let grade: InsiderCurveScore['grade']
-  if (finalScore >= 80) grade = 'DEFINITE_INSIDER'
-  else if (finalScore >= 65) grade = 'LIKELY_INSIDER'
-  else if (finalScore >= 50) grade = 'POSSIBLE_EDGE'
-  else if (finalScore >= 35) grade = 'INCONCLUSIVE'
-  else grade = 'NORMAL'
-
-  // Build human-readable reasons
-  const reasons: string[] = []
-  if (effectiveWinRate > 0.85) reasons.push(`Exceptional ${(effectiveWinRate * 100).toFixed(0)}% win rate over ${metrics.tradeCount} trades`)
-  if (effectiveWinRate > 0.70 && effectiveWinRate <= 0.85) reasons.push(`Strong ${(effectiveWinRate * 100).toFixed(0)}% win rate`)
-  if (metrics.maxDrawdown < 0.05 && metrics.tradeCount > 10) reasons.push('Almost never loses — max drawdown under 5%')
-  if (metrics.maxDrawdown < 0.10 && metrics.maxDrawdown >= 0.05) reasons.push('Very small drawdowns — recovers quickly from losses')
-  if (metrics.monotonicity > 0.80) reasons.push('P&L curve goes up in 80%+ of time windows')
-  if (metrics.profitDistribution > 0.60) reasons.push('Profits spread across many different markets (not one lucky bet)')
-  if (metrics.curveSmooth > 0.60) reasons.push('Smooth, consistent upward P&L trajectory')
-  if (metrics.rampSpeed > 3000) reasons.push(`Fast profit accumulation: $${Math.round(metrics.rampSpeed).toLocaleString()}/day`)
-  if (metrics.sharpeRatio > 2) reasons.push(`High return consistency (Sharpe-like ratio: ${metrics.sharpeRatio.toFixed(1)})`)
-  if (metrics.tradeCount < 15) reasons.push('⚠ Limited trade history — score may be unreliable')
-
-  return { score: finalScore, grade, metrics, reasons }
+const realWeightSum = Object.values(REAL_CURVE_WEIGHTS).reduce((a, b) => a + b, 0)
+if (Math.abs(realWeightSum - 1.0) > 0.001) {
+  throw new Error(`Real curve weights do not sum to 1.0: ${realWeightSum}`)
 }
 
-// ============================================================================
-// POSITION NORMALIZATION
-// ============================================================================
+/**
+ * Score the shape of a real P&L graph (0-100) for insider/edge characteristics.
+ */
+export function scoreRealPnLCurve(m: RealPnLMetrics): RealCurveScore {
+  // Component scores, each 0-100.
+  // Positive ratio: 0.60 -> 0, 1.00 -> 100.
+  const positiveScore = clamp01((m.positiveRatio - 0.6) / 0.4) * 100
+  // Drawdown: 0 -> 100, 0.40 -> 0.
+  const ddScore = clamp01(1 - m.maxDrawdown / 0.4) * 100
+  // Slope angle: 5deg -> 0, 40deg -> 100.
+  const slopeScore = clamp01((m.slopeAngleDeg - 5) / 35) * 100
+  // Monotonicity: 0.5 -> 0, 0.95 -> 100.
+  const monoScore = clamp01((m.monotonicity - 0.5) / 0.45) * 100
+  // Straightness (R^2): already 0-1.
+  const consistencyScore = clamp01(m.upSlopeConsistency) * 100
+
+  const composite =
+    positiveScore * REAL_CURVE_WEIGHTS.POSITIVE +
+    ddScore * REAL_CURVE_WEIGHTS.DRAWDOWN +
+    slopeScore * REAL_CURVE_WEIGHTS.SLOPE +
+    monoScore * REAL_CURVE_WEIGHTS.MONO +
+    consistencyScore * REAL_CURVE_WEIGHTS.CONSISTENCY
+
+  let bonus = 0
+  if (m.netPnl > 50000 && m.positiveRatio > 0.9) bonus += 8
+  if (m.maxDrawdown < 0.05 && m.positiveRatio > 0.85) bonus += 8
+  if (m.slopePerDay > 0 && m.recentSlopePerDay > m.slopePerDay * 1.2) bonus += 4
+
+  let penalty = 0
+  if (m.points < 14) penalty += 20 // barely any graph to read
+  else if (m.points < 30) penalty += 10
+  if (m.netPnl <= 0) penalty += 40 // a losing curve can't be an insider shape
+  if (m.belowZeroDepth > 0.25) penalty += 10 // spent real time deep in the red
+
+  const score = Math.round(Math.max(0, Math.min(100, composite + bonus - penalty)))
+
+  let grade: RealCurveScore['grade']
+  if (score >= 80) grade = 'DEFINITE_INSIDER'
+  else if (score >= 65) grade = 'LIKELY_INSIDER'
+  else if (score >= 50) grade = 'POSSIBLE_EDGE'
+  else if (score >= 35) grade = 'INCONCLUSIVE'
+  else grade = 'NORMAL'
+
+  const reasons: string[] = []
+  if (m.positiveRatio >= 0.95) reasons.push(`P&L stayed positive ${(m.positiveRatio * 100).toFixed(0)}% of the time — essentially never in the red`)
+  else if (m.positiveRatio >= 0.8) reasons.push(`P&L positive ${(m.positiveRatio * 100).toFixed(0)}% of the time`)
+  if (m.maxDrawdown < 0.05 && m.peakPnl > 0) reasons.push(`Barely any drawdown — worst dip was ${(m.maxDrawdown * 100).toFixed(1)}% off peak`)
+  else if (m.maxDrawdown < 0.15 && m.peakPnl > 0) reasons.push(`Small drawdowns — worst was ${(m.maxDrawdown * 100).toFixed(0)}% off peak`)
+  if (m.slopeAngleDeg >= 30) reasons.push(`Steep, sustained climb (${m.slopeAngleDeg.toFixed(0)}° normalized slope)`)
+  else if (m.slopeAngleDeg >= 15) reasons.push(`Clear upward slope (${m.slopeAngleDeg.toFixed(0)}° normalized)`)
+  if (m.monotonicity >= 0.8) reasons.push(`Curve rises in ${(m.monotonicity * 100).toFixed(0)}% of time windows`)
+  if (m.upSlopeConsistency >= 0.9) reasons.push(`Remarkably straight climb (R²=${m.upSlopeConsistency.toFixed(2)}) — not one lucky jump`)
+  else if (m.upSlopeConsistency >= 0.75) reasons.push(`Consistent climb (R²=${m.upSlopeConsistency.toFixed(2)})`)
+  if (m.slopePerDay > 0 && m.recentSlopePerDay > m.slopePerDay * 1.2) reasons.push('Still accelerating — recent gains outpace the lifetime average')
+  if (m.netPnl > 0 && m.daysActive >= 1) reasons.push(`Net +$${Math.round(m.netPnl).toLocaleString()} over ${Math.round(m.daysActive)} days ($${Math.round(m.rampSpeed).toLocaleString()}/day)`)
+
+  // Warnings
+  if (m.points < 14) reasons.push(`⚠ Only ${m.points} P&L samples — shape may be unreliable`)
+  if (m.netPnl <= 0) reasons.push('⚠ Net P&L is not positive')
+  if (m.belowZeroDepth > 0.25) reasons.push('⚠ Spent real time meaningfully in the red')
+
+  return { score, grade, metrics: m, reasons }
+}
 
 /**
- * Convert raw UserPosition[] into the display-ready LiveInsiderPosition[].
+ * Hard gate for the "positive-only, high-angle, not flat/negative" list the
+ * user asked for. Returns true only when the graph is unambiguously an
+ * upward, mostly-green, non-flat curve.
  */
-export function normalizeInsiderPositions(
-  positions: UserPosition[],
-  recentThresholdMs = 7 * 24 * 60 * 60 * 1000,
-): LiveInsiderPosition[] {
-  const now = Date.now()
-  return positions
-    .filter(p => p.currentValue > 0)
-    .sort((a, b) => b.currentValue - a.currentValue)
-    .slice(0, 10)
-    .map(p => ({
-      conditionId: p.conditionId,
-      marketTitle: p.marketTitle,
-      outcome: p.outcome,
-      side: 'BUY' as const, // positions are always "long"
-      size: p.size,
-      avgPrice: p.avgPrice,
-      curPrice: p.price,
-      currentValue: p.currentValue,
-      cashPnl: p.cashPnl,
-      percentPnl: p.percentPnl,
-      isRecent: p.resolveTime ? (new Date(p.resolveTime).getTime() - now > 0) : false,
-    }))
+export function isInsiderShapeCurve(m: RealPnLMetrics): boolean {
+  return (
+    m.netPnl > 0 &&
+    m.positiveRatio >= 0.75 &&
+    m.maxDrawdown <= 0.35 &&
+    m.slopeAngleDeg >= 6 &&
+    m.points >= 10
+  )
+}
+
+/**
+ * Downsample a P&L series to at most `maxPoints` evenly-spaced cumulative
+ * values for a compact sparkline. Always keeps the first and last sample.
+ */
+export function downsamplePnLSeries(series: PnLPoint[], maxPoints = 48): number[] {
+  const pts = [...series].filter(p => Number.isFinite(p.p) && Number.isFinite(p.t) && p.t > 0)
+    .sort((a, b) => a.t - b.t)
+  if (pts.length === 0) return []
+  if (pts.length <= maxPoints) return pts.map(p => p.p)
+
+  const out: number[] = []
+  const step = (pts.length - 1) / (maxPoints - 1)
+  for (let i = 0; i < maxPoints; i++) {
+    const idx = Math.round(i * step)
+    out.push(pts[Math.min(idx, pts.length - 1)].p)
+  }
+  return out
 }

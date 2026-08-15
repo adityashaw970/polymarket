@@ -104,7 +104,10 @@ export default async function handler(
       largestTrade,
     }
 
-    const metrics = aggregateTraderMetrics(scoringUser, trades, positions)
+    // Win rate needs the wallet's REDEEM cash-outs to know which markets it
+    // actually won — pass them alongside trades + live positions.
+    const redemptions = activity.filter((a) => a.type === 'REDEEM')
+    const metrics = aggregateTraderMetrics(scoringUser, trades, positions, redemptions)
     const smartMoneyScore = SmartMoneyScorer.calculateSmartMoneyScore(scoringUser, trades, positions)
 
     const highConvictionMarkets = new Set(
