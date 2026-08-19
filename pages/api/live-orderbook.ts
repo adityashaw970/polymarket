@@ -2,6 +2,9 @@ import type { NextApiRequest, NextApiResponse } from 'next'
 import { polymarketAPI } from '../../polymarket-api'
 import { computeOrderBookAnalytics, createOrderBookSnapshot } from '@/orderbook-analytics'
 import { processToken, type TokenSignal } from '@/signal-pipeline'
+import { getEventProbability } from '@/event-state/provider'
+import type { EventProbability } from '@/event-state/provider'
+import type { MatchFailure } from '@/event-state/map'
 import { cache, CacheKeys, CACHE_TTL } from '../../cache'
 import { createSuccessResponse, createErrorResponse, pLimit } from '../../utils'
 import { APIResponse, GammaEvent, OrderBook, OrderBookAnalytics, CLOBPrice } from '../../types'
@@ -19,6 +22,15 @@ interface LiveTokenData {
    * different from "no signal" and is rendered differently.
    */
   signal: TokenSignal | null
+  /**
+   * What the real world says, or why it cannot say it.
+   *
+   * The only input here that is not derived from the same tape as everything else,
+   * which is why it is carried separately rather than folded into the signal: when
+   * it is missing, the reason is worth reading, and when it is present but not
+   * actionable, the distinction matters more than the number.
+   */
+  eventState: EventProbability | MatchFailure | null
   /**
    * Trades in this market the API labelled with neither an asset nor an outcome
    * index, so they could not be attributed to a token. Surfaced rather than hidden:
@@ -189,7 +201,9 @@ async function analyzeToken(
   tokenId: string,
   outcomeIndex: number,
   outcomeName: string,
-  conditionId: string
+  conditionId: string,
+  /** Market text used to locate a real-world fixture for this outcome. */
+  marketContext: { question: string; slug?: string; outcomeNames?: string[] }
 ): Promise<LiveTokenData> {
   const defaultResult: LiveTokenData = {
     tokenId,
@@ -197,6 +211,7 @@ async function analyzeToken(
     outcomeName,
     analytics: null,
     signal: null,
+    eventState: null,
     unattributedTrades: 0,
     bookSnapshot: null,
     hasLiveBook: false,
@@ -267,6 +282,28 @@ async function analyzeToken(
     const analytics = computeOrderBookAnalytics(book, tokenTrades, priceHistory, previousSnapshot, minTickSize)
     cache.set(snapshotKey, createOrderBookSnapshot(book), 600_000)
 
+    // The one input that is not downstream of this same tape. Fetched before the
+    // signal so its probability can feed the divergence term, and kept in full so
+    // the panel can show the score and the reason rather than a bare number.
+    // Never allowed to fail the token: no fixture is the common case, not an error.
+    let eventState: EventProbability | MatchFailure | null = null
+    try {
+      eventState = await getEventProbability({
+        question: marketContext.question,
+        slug: marketContext.slug,
+        outcomeNames: marketContext.outcomeNames,
+        outcomeName,
+      })
+    } catch (err) {
+      console.error(`[analyzeToken] event state failed for ${tokenId}:`, err)
+    }
+
+    // Only an actionable reading is handed to the engine. A suppressed one leaves
+    // eventDivergence reading "no data", which is the honest rendering of "there is
+    // a number and it should not be traded on".
+    const eventImpliedProb =
+      eventState && 'prob' in eventState && eventState.actionable ? eventState.prob : null
+
     // Persist, then score, then gate. This is also where the trade list gets
     // deduped, so the signal never sees the same match twice under two names.
     // Never allowed to break the dashboard: a storage or signal failure downgrades
@@ -276,6 +313,7 @@ async function analyzeToken(
       signal = processToken(book, tokenTrades, {
         bookAgeMs: copyAgeMs(receivedAt),
         bookQuiescenceMs: bookQuiescenceMs(book, receivedAt),
+        eventImpliedProb,
       })
     } catch (err) {
       console.error(`[analyzeToken] signal pipeline failed for ${tokenId}:`, err)
@@ -287,6 +325,7 @@ async function analyzeToken(
       outcomeName,
       analytics,
       signal,
+      eventState,
       unattributedTrades,
       bookSnapshot: {
         bids: book.bids.slice(0, 20),
@@ -445,7 +484,10 @@ export default async function handler(
           tokenId,
           idx,
           market.outcomes?.[idx] ?? `Outcome ${idx}`,
-          market.conditionId || market.id
+          market.conditionId || market.id,
+          // The event slug is what carries the league and both team abbreviations
+          // ("mlb-det-pit-2026-08-19"), so it is the strongest fixture hint available.
+          { question: market.question, slug: event.slug, outcomeNames: market.outcomes ?? [] }
         )
       ),
       5 // max 5 concurrent CLOB requests

@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LiveOrderbookResponse, LiveMarketData } from '../../pages/api/live-orderbook'
 import { TopHoldersResponse } from '../../pages/api/top-holders'
+import SignalPanel from './SignalPanel'
 import { OrderBookAnalytics } from '../types'
 import { APIResponse } from '../types'
 
@@ -1607,6 +1608,22 @@ export function OrderbookDashboard() {
                 selectedToken={selectedToken}
                 setSelectedToken={setSelectedToken}
               />
+            )}
+
+            {/* THE SIGNAL — first thing under the selector, because it is the only
+                 block on the page that answers "should I trade". Everything below it
+                 describes the book; this decides. It renders the blocking gate rather
+                 than a score when the signal cannot fire, so a green number can never
+                 sit above a book that cannot fill an order. */}
+            {currentMarket && currentToken && (
+              <div className="space-y-0">
+                <SectionTitle icon="🚦">Signal</SectionTitle>
+                <SignalPanel
+                  signal={currentToken.signal}
+                  outcomeName={currentToken.outcomeName}
+                  eventState={currentToken.eventState}
+                />
+              </div>
             )}
 
             {/* Top Holders — pooled across every market in the event (Ask 5).
