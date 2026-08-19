@@ -91,10 +91,10 @@ export interface OrderBookAnalyticsGrouped {
     description: string
   }
 
-  /** Spoofing & market-maker pattern detection */
+  /** Book churn & market-maker pattern detection */
   patterns: {
-    spoofingScore: number           // 0-100
-    spoofingRisk: 'LOW' | 'MEDIUM' | 'HIGH'
+    bookChurnScore: number           // 0-100
+    bookChurnRisk: 'LOW' | 'MEDIUM' | 'HIGH'
     marketMakerScore: number        // 0-100
     marketMakerPresence: 'WEAK' | 'MODERATE' | 'STRONG'
     cancellationCount: number
@@ -102,25 +102,18 @@ export interface OrderBookAnalyticsGrouped {
     cancellationSuspicion: 'LOW' | 'MEDIUM' | 'HIGH'
   }
 
-  /** Probability of next price tick */
+  /** Heuristic composite imbalance score */
   prediction: {
-    nextTickUpProbability: number
-    nextTickDownProbability: number
+    compositeImbalanceScore: number
     bias: 'STRONGLY_BULLISH' | 'BULLISH' | 'NEUTRAL' | 'BEARISH' | 'STRONGLY_BEARISH'
     confidence: 'LOW' | 'MEDIUM' | 'HIGH'
     explanation: string
   }
 
-  /** Hidden / iceberg liquidity estimate */
-  hiddenLiquidity: {
-    estimate: number
-    description: string
-  }
-
   /** Volatility */
   volatility: {
     realized: number                // from recent price history (log-returns)
-    implied: number                 // inferred from spread + depth
+    liquidityStressProxy: number    // inferred from spread + depth
     forecast: number                // blended prediction
     regime: 'LOW_VOLATILITY' | 'MODERATE_VOLATILITY' | 'HIGH_VOLATILITY'
   }
@@ -234,7 +227,7 @@ function buildExplanation(up: number, imbalance: number, netFlow: number): strin
 }
 
 function groupAnalytics(a: OrderBookAnalytics, book: OrderBook): OrderBookAnalyticsGrouped {
-  const upProb = a.nextTickUpProbability
+  const upProb = a.compositeImbalanceScore / 100
 
   const liqChange = a.liquidityChange
   const liqTrend: 'IMPROVING' | 'STABLE' | 'DETERIORATING' =
@@ -310,10 +303,10 @@ function groupAnalytics(a: OrderBookAnalytics, book: OrderBook): OrderBookAnalyt
           : 'No significant whale orders detected in recent trades',
     },
     patterns: {
-      spoofingScore: a.spoofingScore,
-      spoofingRisk:
-        a.spoofingScore >= 70 ? 'HIGH' :
-        a.spoofingScore >= 40 ? 'MEDIUM' : 'LOW',
+      bookChurnScore: a.bookChurnScore,
+      bookChurnRisk:
+        a.bookChurnScore >= 70 ? 'HIGH' :
+        a.bookChurnScore >= 40 ? 'MEDIUM' : 'LOW',
       marketMakerScore: a.marketMakerScore,
       marketMakerPresence:
         a.marketMakerScore >= 70 ? 'STRONG' :
@@ -325,23 +318,14 @@ function groupAnalytics(a: OrderBookAnalytics, book: OrderBook): OrderBookAnalyt
         a.cancellationCount >= 3 ? 'MEDIUM' : 'LOW',
     },
     prediction: {
-      nextTickUpProbability: upProb,
-      nextTickDownProbability: a.nextTickDownProbability,
+      compositeImbalanceScore: a.compositeImbalanceScore,
       bias: labelBias(upProb),
       confidence: labelConfidence(upProb),
       explanation: buildExplanation(upProb, a.bidAskImbalance, a.netOrderFlow),
     },
-    hiddenLiquidity: {
-      estimate: a.hiddenLiquidityEstimate,
-      description:
-        a.hiddenLiquidityEstimate > 0
-          ? `Estimated ${a.hiddenLiquidityEstimate.toFixed(0)} hidden shares — ` +
-            `executed volume exceeded visible book depth, suggesting iceberg orders`
-          : 'No evidence of significant hidden (iceberg) liquidity',
-    },
     volatility: {
       realized: a.realizedVolatility,
-      implied: a.impliedVolatility,
+      liquidityStressProxy: a.liquidityStressProxy,
       forecast: a.volatilityForecast,
       regime:
         a.volatilityForecast > 10 ? 'HIGH_VOLATILITY' :
@@ -383,7 +367,11 @@ async function analyzeMarket(market: GammaMarket): Promise<TokenOrderbook[]> {
       const trades = tradesRes.status === 'fulfilled' ? tradesRes.value : []
       const priceHistory = pricesRes.status === 'fulfilled' ? pricesRes.value : []
 
-      const raw = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot)
+      const conditionId = market.conditionId || market.id
+      const clobMarket = conditionId ? await polymarketAPI.getClobMarket(conditionId) : null
+      const minTickSize = clobMarket?.minTickSize ?? 0.001
+
+      const raw = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot, minTickSize)
       const grouped = groupAnalytics(raw, book)
 
       // Save snapshot for next diff
@@ -512,7 +500,7 @@ export default async function handler(
 
     // Dominant bias across all tokens
     const avgUpProb = totalTokens > 0
-      ? allTokens.reduce((s, t) => s + t.raw.nextTickUpProbability, 0) / totalTokens
+      ? allTokens.reduce((s, t) => s + (t.raw.compositeImbalanceScore / 100), 0) / totalTokens
       : 0.5
     const overallBias = labelBias(avgUpProb)
 

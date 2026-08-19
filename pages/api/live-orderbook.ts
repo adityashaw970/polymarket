@@ -51,7 +51,7 @@ export interface LiveOrderbookResponse {
     totalTokensAnalyzed: number
     hasLiveData: boolean
     overallBidAskImbalance: number | null
-    overallNextTickUp: number | null
+    overallCompositeImbalance: number | null
     overallWhaleActivity: number | null
     overallLiquidityScore: number | null
     overallVolatilityForecast: number | null
@@ -164,15 +164,18 @@ async function analyzeToken(
         ])
 
     // ✅ Use allSettled so a timeout on trades/prices doesn't kill the whole token
-    const [bookResult, tradesResult, priceResult] = await Promise.allSettled([
+    const [bookResult, tradesResult, priceResult, clobMarketResult] = await Promise.allSettled([
       tryFetchBook(tokenId),
       cachedTrades ? Promise.resolve(cachedTrades) : polymarketAPI.getTrades({ market: conditionId, limit: 100 }),
       priceHistoryPromise,
+      polymarketAPI.getClobMarket(conditionId),
     ])
 
     const book         = bookResult.status   === 'fulfilled' ? bookResult.value   : null
     const trades       = tradesResult.status === 'fulfilled' ? tradesResult.value : []
     const priceHistory = priceResult.status  === 'fulfilled' ? priceResult.value  : []
+    const clobMarket   = clobMarketResult.status === 'fulfilled' ? clobMarketResult.value : null
+    const minTickSize  = clobMarket?.minTickSize ?? 0.001
 
     // Cache whatever succeeded
     if (tradesResult.status === 'fulfilled' && !cachedTrades) {
@@ -187,7 +190,7 @@ async function analyzeToken(
     }
 
     const previousSnapshot = cache.get<ReturnType<typeof createOrderBookSnapshot>>(snapshotKey)
-    const analytics = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot)
+    const analytics = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot, minTickSize)
     cache.set(snapshotKey, createOrderBookSnapshot(book), 600_000)
 
     return {
@@ -425,7 +428,7 @@ export default async function handler(
         totalTokensAnalyzed,
         hasLiveData,
         overallBidAskImbalance: avgOf(a => a.bidAskImbalance),
-        overallNextTickUp: avgOf(a => a.nextTickUpProbability),
+        overallCompositeImbalance: avgOf(a => a.compositeImbalanceScore),
         overallWhaleActivity: avgOf(a => a.whaleActivity),
         overallLiquidityScore: avgOf(a => a.liquidityScore),
         overallVolatilityForecast: avgOf(a => a.volatilityForecast),

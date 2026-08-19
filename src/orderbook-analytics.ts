@@ -20,7 +20,8 @@ export function computeOrderBookAnalytics(
   book: OrderBook,
   recentTrades: UserTrade[],
   priceHistory: CLOBPrice[],
-  previousSnapshot?: OrderBookSnapshot | null
+  previousSnapshot?: OrderBookSnapshot | null,
+  tickSize: number = 0.001
 ): OrderBookAnalytics {
   const now = Date.now()
 
@@ -66,10 +67,11 @@ export function computeOrderBookAnalytics(
 
   const orderFlow = calcNetOrderFlow(recentTrades)
   const whaleData = calcWhaleActivity(recentTrades)
-  const spoofingScore = calcSpoofingScore(book, previousSnapshot)
+  const bookChurnScore = calcBookChurnScore(book, previousSnapshot)
   const marketMakerScore = calcMarketMakerScore(book)
 
-  const nextTick = calcNextTickProbability(imbalance, orderFlow.netFlow, orderFlow.buyVolume + orderFlow.sellVolume)
+  // heuristic composite, NOT a validated predictive probability — see backtest-signal.ts before trusting this
+  const compositeImbalanceScore = calcCompositeImbalanceScore(imbalance, orderFlow.netFlow, orderFlow.buyVolume + orderFlow.sellVolume)
   const volatility = calcVolatilityMetrics(priceHistory, book)
 
   const liquidityScore = calcLiquidityScore(book, spread, book.bids.length, book.asks.length)
@@ -77,10 +79,8 @@ export function computeOrderBookAnalytics(
     ? calcLiquidityChange(totalBidSize + totalAskSize, previousSnapshot.totalBidSize + previousSnapshot.totalAskSize)
     : 0
 
-  const hiddenLiquidityEstimate = calcHiddenLiquidity(recentTrades, totalBidSize + totalAskSize)
-
   // Compute cancellations
-  const cancellations = calcCancellations(book, previousSnapshot, recentTrades)
+  const cancellations = calcCancellations(book, previousSnapshot, recentTrades, tickSize)
 
   // Compute time-based trade rate using a fixed recent 60-second window
   const nowTime = Date.now()
@@ -154,20 +154,17 @@ export function computeOrderBookAnalytics(
     whaleOrders: whaleData.whaleOrders,
     whaleActivity: whaleData.score,
 
-    spoofingScore,
+    bookChurnScore,
     marketMakerScore,
 
-    nextTickUpProbability: nextTick.up,
-    nextTickDownProbability: nextTick.down,
+    compositeImbalanceScore,
 
     realizedVolatility: volatility.realized,
-    impliedVolatility: volatility.implied,
+    liquidityStressProxy: volatility.implied,
     volatilityForecast: volatility.forecast,
 
     liquidityScore,
     liquidityChange,
-
-    hiddenLiquidityEstimate,
 
     cancellationCount: cancellations.count,
     cancellationVolume: cancellations.volume,
@@ -207,12 +204,12 @@ export function createOrderBookSnapshot(book: OrderBook): OrderBookSnapshot {
 function calcCancellations(
   currentBook: OrderBook,
   previousSnapshot?: OrderBookSnapshot | null,
-  recentTrades?: UserTrade[]
+  recentTrades?: UserTrade[],
+  tickSize: number = 0.001
 ): { count: number; volume: number } {
   if (!previousSnapshot?.bids || !previousSnapshot?.asks) return { count: 0, volume: 0 }
 
-  const TICK = 0.001
-  const round = (p: number) => Math.round(p / TICK) * TICK
+  const round = (p: number) => Math.round(p / tickSize) * tickSize
 
   // Executed volume at each rounded price since snapshot
   const tradesSince = (recentTrades ?? []).filter(t => t.timestamp > previousSnapshot.timestamp)
@@ -421,10 +418,13 @@ function calcWhaleActivity(trades: UserTrade[]): {
   return { whaleOrders, score }
 }
 
-function calcSpoofingScore(book: OrderBook, previousSnapshot?: OrderBookSnapshot | null): number {
+/**
+ * Detects aggregate size volatility across short time windows (not actual spoof/cancel-replace patterns).
+ */
+function calcBookChurnScore(book: OrderBook, previousSnapshot?: OrderBookSnapshot | null): number {
   if (!previousSnapshot) return 0
 
-  // Spoofing: large size changes in short time (orders placed then quickly cancelled)
+  // Aggregate size changes in short time
   const currentTotal = sumSizes(book.bids) + sumSizes(book.asks)
   const previousTotal = previousSnapshot.totalBidSize + previousSnapshot.totalAskSize
 
@@ -434,7 +434,7 @@ function calcSpoofingScore(book: OrderBook, previousSnapshot?: OrderBookSnapshot
   if (timeDiff > 30_000) return 0  // only last 30 seconds
   if (timeDiff < 1_000) return 0   // too fast to measure reliably
 
-  // Rapid large changes indicate potential spoofing
+  // Rapid large changes indicate potential book churn
   const changePercent = Math.abs(currentTotal - previousTotal) / previousTotal
   const rapidChange = changePercent > 0.3
 
@@ -485,24 +485,18 @@ function coefficientOfVariation(values: number[]): number {
   return stdDev / mean
 }
 
-function calcNextTickProbability(
+// Heuristic composite score (0-100), NOT a validated predictive probability
+function calcCompositeImbalanceScore(
   imbalance: number,
   netFlow: number,
   totalVolume: number
-): {
-  up: number
-  down: number
-} {
+): number {
   const imbalanceSignal = (imbalance + 1) / 2  // 0–1
   const normalizedFlow = totalVolume > 0 ? netFlow / totalVolume : 0  // -1 to 1
   const flowSignal = (normalizedFlow + 1) / 2  // 0–1
 
-  const upProb = imbalanceSignal * 0.6 + flowSignal * 0.4
-  const clampedUp = Math.max(0.05, Math.min(0.95, upProb))
-  return {
-    up: clampedUp,
-    down: 1 - clampedUp,
-  }
+  const composite = imbalanceSignal * 0.6 + flowSignal * 0.4
+  return Math.round(Math.max(0, Math.min(1, composite)) * 100)
 }
 
 function calcVolatilityMetrics(priceHistory: CLOBPrice[], book: OrderBook): {
@@ -578,17 +572,4 @@ function calcLiquidityScore(book: OrderBook, spread: number, bidLevels: number, 
 function calcLiquidityChange(currentTotal: number, previousTotal: number): number {
   if (previousTotal === 0) return 0
   return ((currentTotal - previousTotal) / previousTotal) * 100
-}
-
-function calcHiddenLiquidity(trades: UserTrade[], visibleBookSize: number): number {
-  if (trades.length < 5 || visibleBookSize === 0) return 0
-
-  // Avg single trade size vs avg book replenishment implied by visible depth
-  const avgTradeSize = trades.reduce((s, t) => s + t.sharesTraded, 0) / trades.length
-  const impliedAvgLevelSize = visibleBookSize / Math.max(1, trades.length * 0.1)
-
-  // If trades are consistently larger than the visible levels they consume,
-  // the difference is a rough iceberg estimate
-  const excess = Math.max(0, avgTradeSize - impliedAvgLevelSize)
-  return excess * trades.length * 0.3
 }

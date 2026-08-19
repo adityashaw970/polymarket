@@ -357,6 +357,10 @@ function parseStringArray(value: unknown): string[] {
 function normalizeMarket(raw: RawMarket): GammaMarket {
   const outcomes = parseStringArray(raw.outcomes)
   const clobTokenIds = parseStringArray(raw.clobTokenIds)
+  // Gamma returns outcomePrices as a JSON-string array of decimal strings
+  // (e.g. "[\"0.06\",\"0.94\"]"), parallel to `outcomes`. parseStringArray
+  // handles the string→array unwrap; toNumber turns each into a 0-1 price.
+  const outcomePrices = parseStringArray(raw.outcomePrices).map((s) => toNumber(s))
   const events = Array.isArray(raw.events) ? raw.events : []
   const tags = Array.isArray(raw.tags) ? raw.tags : []
 
@@ -378,6 +382,7 @@ function normalizeMarket(raw: RawMarket): GammaMarket {
     endDate: raw.endDate || raw.closingTime || '',
     outcomes,
     clobTokenIds,
+    outcomePrices,
     conditionId: raw.conditionId || raw.id || '',
     tags,
     events,
@@ -936,6 +941,17 @@ export class PolymarketAPI {
       bid: toNumber(payload.bid, NaN) || undefined,
       ask: toNumber(payload.ask, NaN) || undefined,
       midpoint: toNumber(payload.midpoint, NaN) || undefined,
+    }
+  }
+
+  async getClobMarket(conditionId: string): Promise<{ minTickSize: number } | null> {
+    try {
+      await this.clobLimiter.wait()
+      const url = buildUrl(API_ENDPOINTS.CLOB_API, `/markets/${conditionId}`)
+      const payload = await this.requestClobJson<Record<string, unknown>>(url)
+      return { minTickSize: toNumber(payload.minimum_tick_size, 0.001) }
+    } catch {
+      return null // fall back to 0.001 default
     }
   }
 

@@ -127,28 +127,27 @@ function ImbalanceBar({ imbalance }: { imbalance: number }) {
 }
 
 // ── Probability gauge ─────────────────────────────────────────────────────────
-function ProbabilityGauge({ upProb }: { upProb: number }) {
-  const pct = Math.round(upProb * 100)
-  const isUp = upProb > 0.5
-  const color = upProb >= 0.65 ? '#34d399' : upProb <= 0.35 ? '#f87171' : '#fbbf24'
+function CompositeImbalanceGauge({ score }: { score: number }) {
+  const isUp = score > 50
+  const color = score >= 65 ? '#34d399' : score <= 35 ? '#f87171' : '#fbbf24'
 
   return (
     <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
-      <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-2">Next Tick Probability</div>
+      <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-2">Composite Imbalance Score</div>
       <div className="flex items-center gap-3">
         <div className="flex-1 h-4 rounded-full overflow-hidden bg-rose-500/20 relative">
           <div
             className="absolute inset-y-0 left-0 rounded-full transition-all duration-700"
-            style={{ width: `${pct}%`, background: color, opacity: 0.7 }}
+            style={{ width: `${score}%`, background: color, opacity: 0.7 }}
           />
         </div>
         <span className="text-lg font-black font-mono" style={{ color }}>
-          {isUp ? '▲' : '▼'} {pct}%
+          {isUp ? '▲' : '▼'} {score}/100
         </span>
       </div>
       <div className="flex justify-between mt-2 text-xs text-slate-400 font-semibold">
-        <span>↓ Down</span>
-        <span>↑ Up</span>
+        <span>Sell Pressure</span>
+        <span>Buy Pressure</span>
       </div>
     </div>
   )
@@ -398,10 +397,10 @@ function AnalyticsPanel({
         <MetricCard label="Midpoint" value={fmt(a.midpoint, 4)} tone="sky" icon="◎" />
       </div>
 
-      {/* Imbalance + Probability */}
+      {/* Imbalance + Composite Score */}
       <div className="grid sm:grid-cols-2 gap-3">
         <ImbalanceBar imbalance={a.bidAskImbalance} />
-        <ProbabilityGauge upProb={a.nextTickUpProbability} />
+        <CompositeImbalanceGauge score={a.compositeImbalanceScore} />
       </div>
 
       {/* Depth chart */}
@@ -472,15 +471,15 @@ function AnalyticsPanel({
       <SectionTitle icon="💸">Expected Slippage</SectionTitle>
       <SlippageTable a={a} />
 
-      {/* Hidden liquidity */}
-      <SectionTitle icon="🔍">Hidden Liquidity</SectionTitle>
+      {/* Book depth */}
+      <SectionTitle icon="🔍">Book Depth</SectionTitle>
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
         <MetricCard
-          label="Hidden Liq Est."
-          value={fmtNum(a.hiddenLiquidityEstimate, 0)}
-          sub="shares (iceberg)"
-          tone={a.hiddenLiquidityEstimate > 1000 ? 'amber' : 'neutral'}
-          icon="🧊"
+          label="Composite Imbalance"
+          value={`${a.compositeImbalanceScore}/100`}
+          sub="heuristic score"
+          tone={a.compositeImbalanceScore > 50 ? 'green' : 'red'}
+          icon="⚖️"
         />
         <MetricCard
           label="Total Bid Depth"
@@ -509,7 +508,7 @@ function AnalyticsPanel({
             score={a.whaleActivity}
             color={a.whaleActivity > 70 ? '#fb923c' : a.whaleActivity > 40 ? '#fbbf24' : '#34d399'}
           />
-          <ScoreBar label="Spoofing Risk" score={a.spoofingScore} color={a.spoofingScore > 50 ? '#f87171' : '#94a3b8'} />
+          <ScoreBar label="Book Churn" score={a.bookChurnScore} color={a.bookChurnScore > 50 ? '#f87171' : '#94a3b8'} />
           <ScoreBar label="Market Maker" score={a.marketMakerScore} color="#818cf8" />
           <ScoreBar label="Liquidity Score" score={a.liquidityScore} color={a.liquidityScore > 60 ? '#34d399' : a.liquidityScore > 30 ? '#fbbf24' : '#f87171'} />
         </div>
@@ -594,11 +593,11 @@ function AnalyticsPanel({
       <SectionTitle icon="🎯">Patterns</SectionTitle>
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
         <MetricCard
-          label="Spoofing Risk"
-          value={a.spoofingScore >= 70 ? 'HIGH' : a.spoofingScore >= 40 ? 'MEDIUM' : 'LOW'}
-          sub={`score: ${a.spoofingScore.toFixed(0)}/100`}
-          tone={a.spoofingScore >= 70 ? 'red' : a.spoofingScore >= 40 ? 'amber' : 'green'}
-          icon="⚠️"
+          label="Book Churn"
+          value={a.bookChurnScore >= 70 ? 'HIGH' : a.bookChurnScore >= 40 ? 'MEDIUM' : 'LOW'}
+          sub={`score: ${a.bookChurnScore.toFixed(0)}/100`}
+          tone={a.bookChurnScore >= 70 ? 'red' : a.bookChurnScore >= 40 ? 'amber' : 'green'}
+          icon="⚡"
         />
         <MetricCard
           label="Market Maker"
@@ -624,7 +623,7 @@ function AnalyticsPanel({
       <SectionTitle icon="📈">Volatility Forecast</SectionTitle>
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
         <MetricCard label="Realized Vol" value={`${fmt(a.realizedVolatility, 2)}%`} icon="📊" />
-        <MetricCard label="Implied Vol" value={`${fmt(a.impliedVolatility, 2)}%`} icon="🔭" />
+        <MetricCard label="Liq Stress" value={`${fmt(a.liquidityStressProxy, 2)}%`} icon="🔭" />
         <MetricCard
           label="Forecast"
           value={`${fmt(a.volatilityForecast, 2)}%`}
@@ -654,13 +653,97 @@ interface LiveTokenMeta { tokenId: string; outcomeName: string }
 const HOLDERS_PER_PAGE = 15
 const HOLDERS_REFRESH_MS = 60_000  // refresh holders every 60 s — independent of main CLOB refresh
 
+// Expandable trader profile inside each holder row (Ask 4). Mirrors the
+// TraderDetail payload from /api/insider-watch/trader-detail — kept local so
+// this client component never imports server-route code.
+type HolderWindow = '1d' | '1w' | '1m'
+const HOLDER_WINDOW_OPTIONS: { value: HolderWindow; label: string; long: string }[] = [
+  { value: '1d', label: '1D', long: '1 day' },
+  { value: '1w', label: '1W', long: '1 week' },
+  { value: '1m', label: '1M', long: '1 month' },
+]
+const holderWindowLong = (w: HolderWindow) => HOLDER_WINDOW_OPTIONS.find(o => o.value === w)?.long ?? w
+
+interface HolderWindowShape {
+  positiveRatio: number // 0-1
+  maxDrawdown: number // 0-1
+  slopeAngleDeg: number // 0-90
+}
+interface HolderTraderWindowData {
+  netPnl: number
+  spark: number[]
+  metrics: HolderWindowShape | null // null when the window has < 2 samples
+}
+interface HolderTraderDetail {
+  wallet: string
+  displayName?: string
+  profileImage?: string
+  joinedAt: number
+  joinedDaysAgo: number
+  predictions: number
+  winRate: number // fetched but intentionally not shown here (Ask 3)
+  volume: number
+  pnl: number
+  windows: Record<HolderWindow, HolderTraderWindowData>
+}
+interface HolderDetailState {
+  loading: boolean
+  error?: string
+  data?: HolderTraderDetail
+}
+
+/** Compact inline sparkline of a wallet's window-rebased cumulative-P&L graph. */
+function HolderMiniSpark({ values }: { values: number[] }) {
+  const width = 320
+  const height = 44
+  if (!values || values.length < 2) return null
+  let min = values[0]
+  let max = values[0]
+  for (const v of values) {
+    if (v < min) min = v
+    if (v > max) max = v
+  }
+  const range = max - min || 1
+  const dx = width / (values.length - 1)
+  const yFor = (v: number) => height - ((v - min) / range) * height
+  const d = values.map((v, i) => `${i === 0 ? 'M' : 'L'}${(i * dx).toFixed(1)},${yFor(v).toFixed(2)}`).join(' ')
+  const up = values[values.length - 1] >= values[0]
+  const stroke = up ? '#34d399' : '#fb7185'
+  return (
+    <svg
+      viewBox={`0 0 ${width} ${height}`}
+      preserveAspectRatio="none"
+      width="100%"
+      height={height}
+      className="block"
+      role="img"
+      aria-label="Profit and loss graph"
+    >
+      <path d={`${d} L${width},${height} L0,${height} Z`} fill={stroke} fillOpacity="0.12" stroke="none" />
+      <path
+        d={d}
+        fill="none"
+        stroke={stroke}
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+        strokeLinecap="round"
+        vectorEffect="non-scaling-stroke"
+      />
+    </svg>
+  )
+}
+
+
 function TopHoldersPanel({
   conditionId,
   tokens,
+  eventSlug,
 }: {
   conditionId: string
   tokens: LiveTokenMeta[]
+  eventSlug?: string
 }) {
+  const isEventMode = !!eventSlug
   const [data, setData] = useState<TopHoldersResponse | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -669,6 +752,12 @@ function TopHoldersPanel({
   const [page, setPage] = useState(0)              // pagination within active tab
   const [copiedWallet, setCopiedWallet] = useState<string | null>(null)
 
+  // Ask 4 — lazy per-wallet trader profile shown when a holder row is expanded.
+  // Single-open: at most one row expanded at a time.
+  const [expandedWallet, setExpandedWallet] = useState<string | null>(null)
+  const [details, setDetails] = useState<Record<string, HolderDetailState>>({})
+  const [detailWindow, setDetailWindow] = useState<Record<string, HolderWindow>>({})
+
   // Stable key so useEffect doesn't re-fire on every parent render.
   // Only changes when conditionId or actual token list changes.
   const tokensKey = useMemo(
@@ -676,8 +765,13 @@ function TopHoldersPanel({
     [tokens]
   )
 
-  // Build the API URL once per stable key
+  // Build the API URL once per stable key.
+  // Event mode (Ask 5): pool the top 100 holders across every market in the
+  // event. Single-market mode is the fallback when no eventSlug is available.
   const apiUrl = useMemo(() => {
+    if (eventSlug) {
+      return `/api/top-holders?eventSlug=${encodeURIComponent(eventSlug)}&limit=100`
+    }
     const tokenIds   = tokens.map(t => t.tokenId).join(',')
     const outcomeNames = tokens.map(t => t.outcomeName).join(',')
     return (
@@ -688,7 +782,7 @@ function TopHoldersPanel({
       (outcomeNames ? `&outcomes=${encodeURIComponent(outcomeNames)}` : '')
     )
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conditionId, tokensKey])
+  }, [conditionId, tokensKey, eventSlug])
 
   const doFetch = useCallback(() => {
     setLoading(true)
@@ -706,11 +800,15 @@ function TopHoldersPanel({
       .finally(() => setLoading(false))
   }, [apiUrl])
 
-  // Initial fetch + periodic refresh (independent of CLOB refresh)
+  // Initial fetch + periodic refresh (independent of CLOB refresh). Switching
+  // market/event also collapses any expanded holder so a stale profile never
+  // lingers under a different row (folded in here rather than a bare setState
+  // effect, which the react-hooks lint rule rejects as a cascading render).
   useEffect(() => {
     if (!conditionId) return
     setActiveTab(0)
     setPage(0)
+    setExpandedWallet(null)
     doFetch()
     const timer = setInterval(doFetch, HOLDERS_REFRESH_MS)
     return () => clearInterval(timer)
@@ -718,6 +816,26 @@ function TopHoldersPanel({
 
   // Reset pagination when tab changes
   useEffect(() => { setPage(0) }, [activeTab])
+
+  const fetchHolderDetail = useCallback(async (wallet: string) => {
+    setDetails(prev => ({ ...prev, [wallet]: { loading: true } }))
+    try {
+      const res = await fetch(`/api/insider-watch/trader-detail?wallet=${wallet}`)
+      const json = (await res.json()) as APIResponse<HolderTraderDetail>
+      if (json.success && json.data) {
+        setDetails(prev => ({ ...prev, [wallet]: { loading: false, data: json.data } }))
+      } else {
+        setDetails(prev => ({ ...prev, [wallet]: { loading: false, error: json.error || 'Failed to load trader detail' } }))
+      }
+    } catch {
+      setDetails(prev => ({ ...prev, [wallet]: { loading: false, error: 'Failed to load trader detail' } }))
+    }
+  }, [])
+
+  const toggleHolder = (wallet: string) => {
+    setExpandedWallet(prev => (prev === wallet ? null : wallet))
+    if (!details[wallet]) void fetchHolderDetail(wallet)
+  }
 
   const pnlColor = (pnl: number) =>
     pnl > 0 ? 'text-emerald-400' : pnl < 0 ? 'text-rose-400' : 'text-slate-400'
@@ -781,6 +899,11 @@ function TopHoldersPanel({
               {totalUsers} users
             </span>
           )}
+          {isEventMode && (
+            <span className="text-[9px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 font-medium">
+              all markets
+            </span>
+          )}
           {loading && (
             <span className="text-[9px] text-slate-600 animate-pulse">updating…</span>
           )}
@@ -837,7 +960,9 @@ function TopHoldersPanel({
           )}
 
           {!loading && currentGroup && currentGroup.holders.length === 0 && (
-            <div className="text-sm text-slate-500 italic py-2">No holders found for this outcome.</div>
+            <div className="text-sm text-slate-500 italic py-2">
+              {isEventMode ? 'No holders found across this event’s markets yet.' : 'No holders found for this outcome.'}
+            </div>
           )}
 
           {currentGroup && allHolders.length > 0 && (
@@ -845,25 +970,33 @@ function TopHoldersPanel({
               {/* Column headers */}
               <div
                 className="grid gap-2 mb-2 px-2"
-                style={{ gridTemplateColumns: '2.5rem 1fr 6.5rem 6.5rem 7.5rem 6rem 6rem 5.5rem' }}
+                style={{ gridTemplateColumns: '2.5rem 1fr 6.5rem 6.5rem 7.5rem 6rem 5.5rem 1.5rem' }}
               >
                 <span className="text-xs uppercase tracking-wider text-slate-500 font-bold">#</span>
                 <span className="text-xs uppercase tracking-wider text-slate-500 font-bold">User</span>
                 <span className="text-xs uppercase tracking-wider text-slate-500 font-bold text-right">Shares</span>
                 <span className="text-xs uppercase tracking-wider text-slate-500 font-bold text-right">Avg Price</span>
                 <span className="text-xs uppercase tracking-wider text-slate-500 font-bold text-right">Profit / Loss</span>
-                <span className="text-xs uppercase tracking-wider text-emerald-400/80 font-bold text-right">Win Rate</span>
                 <span className="text-xs uppercase tracking-wider text-violet-400/80 font-bold text-right">Predictions</span>
                 <span className="text-xs uppercase tracking-wider text-violet-400/80 font-bold text-right">Joined</span>
+                <span className="sr-only">Expand</span>
               </div>
 
               <div className="space-y-1.5">
                 {pageHolders.map((holder, i) => {
                   const globalIdx = page * HOLDERS_PER_PAGE + i
+                  const detail = details[holder.proxyWallet]
+                  const isOpen = expandedWallet === holder.proxyWallet
                   return (
+                    <div key={holder.proxyWallet}>
                     <div
-                      key={holder.proxyWallet}
-                      className={`grid gap-2 items-center px-2 py-2.5 rounded-lg transition ${
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => toggleHolder(holder.proxyWallet)}
+                      onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleHolder(holder.proxyWallet) } }}
+                      className={`grid gap-2 items-center px-2 py-2.5 rounded-lg transition cursor-pointer ${
+                        isOpen ? 'ring-1 ring-violet-400/40 ' : ''
+                      }${
                         globalIdx === 0
                           ? 'bg-amber-400/8 border border-amber-400/15'
                           : globalIdx === 1
@@ -872,7 +1005,7 @@ function TopHoldersPanel({
                           ? 'bg-white/3 border border-white/5'
                           : 'bg-white/2 border border-white/3 hover:bg-white/4'
                       }`}
-                      style={{ gridTemplateColumns: '2.5rem 1fr 6.5rem 6.5rem 7.5rem 6rem 6rem 5.5rem' }}
+                      style={{ gridTemplateColumns: '2.5rem 1fr 6.5rem 6.5rem 7.5rem 6rem 5.5rem 1.5rem' }}
                     >
                       {/* Rank */}
                       <span className={`text-sm font-black font-mono text-center ${
@@ -912,7 +1045,7 @@ function TopHoldersPanel({
                             </span>
                             <button
                               title="Copy wallet address"
-                              onClick={() => copyWallet(holder.proxyWallet)}
+                              onClick={e => { e.stopPropagation(); copyWallet(holder.proxyWallet) }}
                               className="shrink-0 text-[8px] px-1 py-0.5 rounded bg-white/5 hover:bg-white/10 text-slate-500 hover:text-sky-300 transition font-mono"
                             >
                               {copiedWallet === holder.proxyWallet ? '✓' : '⎘'}
@@ -928,6 +1061,25 @@ function TopHoldersPanel({
                               ↗
                             </a>
                           </div>
+                          {holder.marketTitle && (
+                            <div className="mt-0.5 truncate text-[10px] text-slate-500" title={holder.marketTitle}>
+                              <span
+                                className={
+                                  holder.outcome.toLowerCase() === 'yes'
+                                    ? 'text-emerald-400/80'
+                                    : holder.outcome.toLowerCase() === 'no'
+                                    ? 'text-rose-400/80'
+                                    : 'text-slate-400'
+                                }
+                              >
+                                {holder.outcome}
+                              </span>
+                              {' · '}{holder.marketTitle}
+                              {holder.marketCount && holder.marketCount > 1 ? (
+                                <span className="text-slate-600"> · +{holder.marketCount - 1} more</span>
+                              ) : null}
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -956,32 +1108,8 @@ function TopHoldersPanel({
                         </div>
                         {holder.avgBuyPrice > 0 && (
                           <div className={`text-[14px] ${pnlColor(holder.unrealizedPnl)}`}>
-                            @ {fmtPrice(currentGroup.currentPrice)} now
+                            @ {fmtPrice(holder.currentPrice)} now
                           </div>
-                        )}
-                      </div>
-
-                      {/* Win Rate */}
-                      <div className="text-right">
-                        {holder.winRate >= 0 ? (
-                          <>
-                            <div
-                              className={`text-[14px] font-bold font-mono ${
-                                holder.winRate >= 0.5
-                                  ? 'text-emerald-400'
-                                  : holder.winRate >= 0.3
-                                  ? 'text-amber-300'
-                                  : 'text-rose-400'
-                              }`}
-                            >
-                              {(holder.winRate * 100).toFixed(0)}%
-                            </div>
-                            <div className="text-[9px] text-slate-600">
-                              {holder.redeemCount}W / {holder.totalPredictions}T
-                            </div>
-                          </>
-                        ) : (
-                          <div className="text-[12px] font-bold font-mono text-slate-600">—</div>
                         )}
                       </div>
 
@@ -1007,6 +1135,113 @@ function TopHoldersPanel({
                         </div>
                         <div className="text-[9px] text-slate-600">joined</div>
                       </div>
+
+                      {/* Expand chevron */}
+                      <span className="text-slate-500 text-xs text-center select-none">{isOpen ? '▾' : '▸'}</span>
+                    </div>
+
+                    {isOpen && (
+                      <div className="mt-1.5 mb-0.5 rounded-lg border border-violet-400/20 bg-slate-950/40 p-3">
+                        {detail?.loading && (
+                          <div className="py-4 text-center text-xs text-slate-500 animate-pulse">Loading trader profile…</div>
+                        )}
+
+                        {detail?.error && (
+                          <div className="flex items-center justify-between gap-2 py-3 text-xs text-rose-300">
+                            <span>{detail.error}</span>
+                            <button
+                              onClick={e => { e.stopPropagation(); void fetchHolderDetail(holder.proxyWallet) }}
+                              className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 font-semibold text-slate-200 hover:bg-white/10 cursor-pointer"
+                            >
+                              Retry
+                            </button>
+                          </div>
+                        )}
+
+                        {detail?.data && (() => {
+                          const w = detailWindow[holder.proxyWallet] ?? '1m'
+                          const win = detail.data.windows[w]
+                          const m = win.metrics
+                          return (
+                            <div className="space-y-3" onClick={e => e.stopPropagation()}>
+                              {/* Per-window P&L graph — 1D / 1W / 1M */}
+                              <div className="rounded-xl border border-white/10 bg-slate-950/60 p-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-[11px] uppercase tracking-wider text-slate-400">
+                                    Profit / loss graph · {holderWindowLong(w)}
+                                  </span>
+                                  <div className="flex items-center gap-1">
+                                    {HOLDER_WINDOW_OPTIONS.map(opt => (
+                                      <button
+                                        key={opt.value}
+                                        onClick={e => { e.stopPropagation(); setDetailWindow(prev => ({ ...prev, [holder.proxyWallet]: opt.value })) }}
+                                        className={`rounded-md px-2 py-0.5 text-[11px] font-semibold transition cursor-pointer ${
+                                          w === opt.value
+                                            ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-500/40'
+                                            : 'text-slate-400 hover:bg-white/5 hover:text-white'
+                                        }`}
+                                      >
+                                        {opt.label}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                                <div className="mt-2">
+                                  {win.spark.length >= 2 ? (
+                                    <HolderMiniSpark values={win.spark} />
+                                  ) : (
+                                    <div className="py-3 text-center text-[11px] text-slate-500">No P&amp;L history for this window.</div>
+                                  )}
+                                </div>
+                                <div className="mt-1.5 flex items-center justify-between text-[11px]">
+                                  <span className="text-slate-400">net · {holderWindowLong(w)}</span>
+                                  <span className={`font-semibold ${pnlColor(win.netPnl)}`}>{fmtPnl(win.netPnl)}</span>
+                                </div>
+                              </div>
+
+                              {/* Shape stats — positive %, max drawdown, slope. NO score. */}
+                              <div className="grid grid-cols-3 gap-2">
+                                <div className="rounded-lg border border-white/10 bg-white/5 p-2.5 text-center">
+                                  <div className="text-[10px] uppercase text-slate-400">Positive</div>
+                                  <div className="mt-1 text-sm font-bold text-emerald-300">{m ? `${(m.positiveRatio * 100).toFixed(0)}%` : '—'}</div>
+                                  <div className="text-[9px] text-slate-500">time in profit</div>
+                                </div>
+                                <div className="rounded-lg border border-white/10 bg-white/5 p-2.5 text-center">
+                                  <div className="text-[10px] uppercase text-slate-400">Max Draw</div>
+                                  <div className="mt-1 text-sm font-bold text-rose-300">{m ? `${(m.maxDrawdown * 100).toFixed(0)}%` : '—'}</div>
+                                  <div className="text-[9px] text-slate-500">worst dip</div>
+                                </div>
+                                <div className="rounded-lg border border-white/10 bg-white/5 p-2.5 text-center">
+                                  <div className="text-[10px] uppercase text-slate-400">Slope</div>
+                                  <div className="mt-1 text-sm font-bold text-sky-300">{m ? `${m.slopeAngleDeg.toFixed(0)}°` : '—'}</div>
+                                  <div className="text-[9px] text-slate-500">climb angle</div>
+                                </div>
+                              </div>
+
+                              {/* Trader summary — join / predictions / volume / all-time P&L. No win rate, no score. */}
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                <div className="rounded-lg border border-white/10 bg-white/5 p-2 text-center">
+                                  <div className="text-[10px] uppercase text-slate-400">Predictions</div>
+                                  <div className="mt-0.5 text-sm font-bold text-white">{fmtPredictions(detail.data.predictions)}</div>
+                                </div>
+                                <div className="rounded-lg border border-white/10 bg-white/5 p-2 text-center">
+                                  <div className="text-[10px] uppercase text-slate-400">Joined</div>
+                                  <div className="mt-0.5 text-sm font-bold text-white">{detail.data.joinedAt > 0 ? fmtJoined(detail.data.joinedAt) : '—'}</div>
+                                </div>
+                                <div className="rounded-lg border border-white/10 bg-white/5 p-2 text-center">
+                                  <div className="text-[10px] uppercase text-slate-400">Volume</div>
+                                  <div className="mt-0.5 text-sm font-bold text-white">{fmtUsd(detail.data.volume)}</div>
+                                </div>
+                                <div className="rounded-lg border border-white/10 bg-white/5 p-2 text-center">
+                                  <div className="text-[10px] uppercase text-slate-400">Total P&amp;L</div>
+                                  <div className={`mt-0.5 text-sm font-bold ${pnlColor(detail.data.pnl)}`}>{fmtUsd(detail.data.pnl)}</div>
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        })()}
+                      </div>
+                    )}
                     </div>
                   )
                 })}
@@ -1048,8 +1283,15 @@ function TopHoldersPanel({
               )}
 
               <div className="mt-2 text-[9px] text-slate-700 flex justify-between items-center">
-                <span>Showing {page * HOLDERS_PER_PAGE + 1}–{Math.min((page + 1) * HOLDERS_PER_PAGE, allHolders.length)} of {allHolders.length} · {currentGroup.outcome}</span>
-                <span>Avg price = weighted avg of BUY trades · refreshes every 90s</span>
+                <span>
+                  Showing {page * HOLDERS_PER_PAGE + 1}–{Math.min((page + 1) * HOLDERS_PER_PAGE, allHolders.length)} of {allHolders.length}
+                  {isEventMode ? ' · pooled across all markets in this event' : ` · ${currentGroup.outcome}`}
+                </span>
+                <span>
+                  {isEventMode
+                    ? 'Ranked by largest position · click a row for the P&L graph · refreshes every 60s'
+                    : 'Avg price = weighted avg of BUY trades · refreshes every 60s'}
+                </span>
               </div>
             </div>
           )}
@@ -1484,9 +1726,9 @@ export function OrderbookDashboard() {
                     tone={data.summary.overallBidAskImbalance != null && data.summary.overallBidAskImbalance > 0 ? 'green' : 'red'}
                   />
                   <MetricCard
-                    label="Next Tick ↑"
-                    value={data.summary.overallNextTickUp != null ? `${(data.summary.overallNextTickUp * 100).toFixed(1)}%` : '—'}
-                    tone={data.summary.overallNextTickUp != null && data.summary.overallNextTickUp > 0.55 ? 'green' : 'red'}
+                    label="Composite Imbalance"
+                    value={data.summary.overallCompositeImbalance != null ? `${data.summary.overallCompositeImbalance.toFixed(0)}/100` : '—'}
+                    tone={data.summary.overallCompositeImbalance != null && data.summary.overallCompositeImbalance > 50 ? 'green' : 'red'}
                   />
                   <MetricCard
                     label="Whale Activity"
@@ -1522,7 +1764,7 @@ export function OrderbookDashboard() {
               />
             )}
 
-            {/* Top Holders — shown for every market with a valid conditionId.
+            {/* Top Holders — pooled across every market in the event (Ask 5).
                  tokens is memoized inside TopHoldersPanel to prevent re-fetch on every CLOB refresh. */}
             {currentMarket && currentMarket.conditionId && (
               <div className="space-y-0">
@@ -1530,6 +1772,7 @@ export function OrderbookDashboard() {
                 <TopHoldersPanel
                   conditionId={currentMarket.conditionId}
                   tokens={(currentMarket.tokens ?? []).map(t => ({ tokenId: t.tokenId, outcomeName: t.outcomeName }))}
+                  eventSlug={data.eventSlug}
                 />
               </div>
             )}

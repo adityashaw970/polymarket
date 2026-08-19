@@ -20,9 +20,11 @@ export interface GammaMarket {
   endDate: string;
   outcomes: string[];
   clobTokenIds: string[];
+  outcomePrices: number[]; // current price (0-1) per outcome, parallel to `outcomes`
   conditionId: string;
   tags: string[];
   events: GammaEvent[];
+  minTickSize?: number;
 }
 
 export interface GammaEvent {
@@ -227,24 +229,20 @@ export interface OrderBookAnalytics {
   whaleActivity: number;
 
   // Pattern detection
-  spoofingScore: number;
+  bookChurnScore: number;
   marketMakerScore: number;
 
-  // Predictions
-  nextTickUpProbability: number;
-  nextTickDownProbability: number;
+  // Signal composites
+  compositeImbalanceScore: number;
 
   // Volatility
   realizedVolatility: number;
-  impliedVolatility: number;
+  liquidityStressProxy: number;
   volatilityForecast: number;
 
   // Liquidity
   liquidityScore: number;
   liquidityChange: number;
-
-  // Hidden liquidity
-  hiddenLiquidityEstimate: number;
 
   // Cancellations
   cancellationCount: number;
@@ -256,6 +254,37 @@ export interface OrderBookAnalytics {
   // Execution speed
   executionSpeedSeconds: number;
   executionSpeedTradesPerSecond: number;
+}
+
+export interface VolumeBucket {
+  startTime: number
+  endTime: number
+  buyVolume: number      // USD notional
+  sellVolume: number
+  imbalance: number      // (buy - sell) / (buy + sell), -1 to 1
+}
+
+export interface SweepEvent {
+  timestamp: number
+  side: 'BUY' | 'SELL'
+  notional: number
+  levelsWalked: number   // how many book levels it crossed
+  priceImpactPercent: number
+}
+
+export interface FlowSignal {
+  tokenId: string
+  timestamp: number
+  imbalanceZScore: number      // vs this market's own trailing baseline
+  recentSweep: SweepEvent | null
+  bucketCount: number          // sample size backing the z-score — show this, low N = untrustworthy
+}
+
+export interface BacktestResult {
+  horizonSeconds: number
+  sampleSize: number
+  outOfSampleHitRate: number
+  outOfSampleCorrelation: number
 }
 
 export interface PriceSizeLevel {
@@ -327,6 +356,50 @@ export interface LargeVolumeWatchConfig {
   minShares?: number; // emit only fills at/above this many shares (the floor)
   pollIntervalMs?: number; // global feed poll cadence
   feedLimit?: number; // recent global trades to pull each poll
+}
+
+// ============================================================================
+// BIG HOLDINGS SCANNER
+// ============================================================================
+// One wallet's current position in one market, valued at the LIVE outcome
+// price. This is what the Big Holdings scanner ranks: `value = shares × current
+// outcome price`, aggregated per (wallet, market) from the real /holders feed —
+// so a wallet that built a large position through many small buys still shows
+// up, even though no single fill ever cleared the live-watch share threshold.
+// Purely observed data; a wallet with no qualifying position simply isn't
+// listed (honest empty state), never a fabricated row.
+
+// One market a wallet holds a qualifying position in — the breakdown behind an
+// aggregated BigHolder row.
+export interface BigHolderMarket {
+  conditionId: string;
+  marketTitle: string;
+  marketSlug: string;
+  eventSlug: string;
+  outcome: string; // dominant outcome name in this market (largest-value leg)
+  shares: number; // shares held in this market (summed across outcomes)
+  value: number; // current USD value in this market = shares × outcome price
+  price: number; // current price (0-1) of the dominant outcome in this market
+}
+
+// A wallet's holdings, DEDUPED across markets: one row per wallet ranked by its
+// TOTAL current position value. The top-level conditionId/marketTitle/outcome/
+// price describe the dominant (largest-value) market for the headline; shares
+// and value are the TOTALS across every market in `markets`.
+export interface BigHolder {
+  wallet: string;
+  displayName?: string;
+  profileImage?: string;
+  conditionId: string; // dominant (largest-value) market — headline display
+  marketTitle: string;
+  marketSlug: string;
+  eventSlug: string;
+  outcome: string; // dominant outcome name (largest-value leg of dominant market)
+  shares: number; // TOTAL shares held across all markets in `markets`
+  value: number; // TOTAL current USD value across all markets in `markets`
+  price: number; // current price (0-1) of the dominant outcome
+  marketCount?: number; // distinct markets this wallet holds a ≥FLOOR position in
+  markets?: BigHolderMarket[]; // per-market breakdown, sorted by value desc
 }
 
 // ============================================================================

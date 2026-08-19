@@ -23,6 +23,7 @@
 
 import { EventEmitter } from 'events'
 
+import { cache } from './cache'
 import { LARGE_VOLUME_DEFAULTS } from './constants'
 import { polymarketAPI } from './polymarket-api'
 import type { LargeTrade, LargeVolumeWatchConfig, UserTrade } from './types'
@@ -50,6 +51,32 @@ class ExpiringSet {
     for (const [key, addedAt] of this.entries) {
       if (now - addedAt > this.ttlMs) this.entries.delete(key)
     }
+  }
+}
+
+/**
+ * Map a raw Data-API trade to the honest `LargeTrade` shape the panel renders.
+ * Module-level so both the live poll loop and the historical backfill
+ * (`getRecentLargeBuys`) produce identical records. Display name is enriched
+ * lazily on row expansion (trader-detail), never fabricated here.
+ */
+function toLargeTrade(t: UserTrade): LargeTrade {
+  return {
+    wallet: t.proxyWallet,
+    userUsername: t.userUsername,
+    userDisplayName: undefined,
+    conditionId: t.conditionId,
+    marketId: t.marketId,
+    marketTitle: t.marketTitle,
+    outcome: t.outcome,
+    side: t.side,
+    price: t.pricePerShare,
+    sharesTraded: t.sharesTraded,
+    totalCost: t.totalCost,
+    timestamp: t.timestamp,
+    hashId: t.hashId,
+    asset: t.asset,
+    outcomeIndex: t.outcomeIndex,
   }
 }
 
@@ -135,33 +162,14 @@ export class LargeVolumePoller extends EventEmitter {
         const key = this.dedupeKey(t)
         if (this.seenHashes.has(key)) continue
         this.seenHashes.add(key)
+        // BUY only: in a prediction market a SELL presupposes an earlier BUY, so
+        // buys are the true entry signal. Sells are never surfaced here.
+        if (t.side !== 'BUY') continue
         if (!Number.isFinite(t.sharesTraded) || t.sharesTraded < this.minShares) continue
-        this.emit('trade', this.toLargeTrade(t))
+        this.emit('trade', toLargeTrade(t))
       }
     } finally {
       this.isPolling = false
-    }
-  }
-
-  private toLargeTrade(t: UserTrade): LargeTrade {
-    return {
-      wallet: t.proxyWallet,
-      userUsername: t.userUsername,
-      // Display name is enriched lazily on row expansion (trader-detail),
-      // never fabricated here.
-      userDisplayName: undefined,
-      conditionId: t.conditionId,
-      marketId: t.marketId,
-      marketTitle: t.marketTitle,
-      outcome: t.outcome,
-      side: t.side,
-      price: t.pricePerShare,
-      sharesTraded: t.sharesTraded,
-      totalCost: t.totalCost,
-      timestamp: t.timestamp,
-      hashId: t.hashId,
-      asset: t.asset,
-      outcomeIndex: t.outcomeIndex,
     }
   }
 }
@@ -176,4 +184,66 @@ export function getLargeVolumePoller(config?: LargeVolumeWatchConfig): LargeVolu
     sharedPoller.updateConfig(config)
   }
   return sharedPoller
+}
+
+/**
+ * Fetch RECENT large BUY fills from the global trades feed so the live panel can
+ * show PAST large buys immediately on connect — not only fills observed after
+ * the SSE connection opened. Pages the global /trades feed filtered to BUY,
+ * keeps fills at/above `minShares`, dedupes by hashId, and stops once `target`
+ * is reached (or the feed runs out). Returns them OLDEST-FIRST so a client that
+ * prepends `[trade, ...prev]` ends with the newest buy on top — the same
+ * ordering the live poll loop emits in.
+ *
+ * Honest + bounded: history depth is limited by how far back the global feed
+ * goes, so a quiet stretch yields a short list, never padded. It is independent
+ * of the poller's `seenHashes` (so it never suppresses live emission to other
+ * subscribers); the client dedupes any overlap with the live burst by row key.
+ * Cached briefly per (minShares, paging) so repeat connections are cheap.
+ */
+export async function getRecentLargeBuys(
+  minShares: number,
+  { maxPages = 12, target = 200 }: { maxPages?: number; target?: number } = {},
+): Promise<LargeTrade[]> {
+  const floor = Math.max(1, minShares)
+  const cacheKey = `recent-large-buys:${floor}:${maxPages}:${target}`
+  const cached = cache.get<LargeTrade[]>(cacheKey)
+  if (cached) return cached
+
+  const feedLimit = LARGE_VOLUME_DEFAULTS.FEED_LIMIT
+  const seen = new Set<string>()
+  const collected: LargeTrade[] = []
+
+  for (let p = 0; p < maxPages && collected.length < target; p++) {
+    let trades: UserTrade[]
+    try {
+      trades = await polymarketAPI.getTrades({
+        limit: feedLimit,
+        offset: p * feedLimit,
+        side: 'BUY',
+        sortBy: 'timestamp',
+        sortDirection: 'desc',
+      })
+    } catch {
+      break // honest: stop the backfill on failure rather than fabricate history
+    }
+    if (trades.length === 0) break // reached the end of the feed
+
+    for (const t of trades) {
+      // Defensive: honor BUY-only even if the API ignores the `side` filter.
+      if (t.side !== 'BUY') continue
+      if (!Number.isFinite(t.sharesTraded) || t.sharesTraded < floor) continue
+      const key = t.hashId || `${t.proxyWallet}:${t.timestamp}:${t.sharesTraded}:${t.pricePerShare}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      collected.push(toLargeTrade(t))
+      if (collected.length >= target) break
+    }
+  }
+
+  // The feed is newest-first; reverse to oldest-first so the client's prepend
+  // leaves the newest buy at the top (matching the live poller's emit order).
+  collected.reverse()
+  cache.set(cacheKey, collected, 25_000)
+  return collected
 }

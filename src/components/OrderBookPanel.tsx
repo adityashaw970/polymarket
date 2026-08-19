@@ -56,27 +56,26 @@ function DepthBar({ side, levels }: { side: 'bid' | 'ask'; levels: { price: numb
   )
 }
 
-function ProbabilityGauge({ upProb }: { upProb: number }) {
-  const pct = Math.round(upProb * 100)
-  const isUp = upProb > 0.5
+function CompositeImbalanceGauge({ score }: { score: number }) {
+  const isUp = score > 50
 
   return (
     <div className="rounded-2xl border border-white/10 bg-slate-950/60 p-3">
-      <div className="text-[10px] uppercase tracking-[0.22em] text-slate-400">Next tick</div>
+      <div className="text-[10px] uppercase tracking-[0.22em] text-slate-400">Composite Imbalance Score</div>
       <div className="mt-2 flex items-center gap-3">
         <div className="flex-1 h-3 rounded-full overflow-hidden bg-rose-400/20">
           <div
             className="h-full rounded-full bg-emerald-400/60 transition-all"
-            style={{ width: `${pct}%` }}
+            style={{ width: `${score}%` }}
           />
         </div>
         <span className={`text-sm font-bold ${isUp ? 'text-emerald-300' : 'text-rose-300'}`}>
-          {isUp ? '↑' : '↓'} {pct}%
+          {score}/100
         </span>
       </div>
       <div className="mt-1 flex justify-between text-[10px] text-slate-500">
-        <span>Down</span>
-        <span>Up</span>
+        <span>Sell Pressure</span>
+        <span>Buy Pressure</span>
       </div>
     </div>
   )
@@ -200,8 +199,8 @@ export function OrderBookPanel({ tokenId, marketTitle }: OrderBookPanelProps) {
         <MetricCard label="Slippage $5K" value={`${a.slippage5000.toFixed(3)}%`} tone={a.slippage5000 > 5 ? 'red' : 'amber'} />
       </div>
 
-      {/* Next Tick Probability */}
-      <ProbabilityGauge upProb={a.nextTickUpProbability} />
+      {/* Composite Imbalance */}
+      <CompositeImbalanceGauge score={a.compositeImbalanceScore} />
 
       {/* Pattern Detection */}
       <div className="grid gap-2 grid-cols-2 sm:grid-cols-4">
@@ -211,9 +210,9 @@ export function OrderBookPanel({ tokenId, marketTitle }: OrderBookPanelProps) {
           tone={a.whaleActivity > 50 ? 'amber' : 'default'}
         />
         <MetricCard
-          label="Spoofing Score"
-          value={`${a.spoofingScore}/100`}
-          tone={a.spoofingScore > 30 ? 'red' : 'default'}
+          label="Book Churn"
+          value={`${a.bookChurnScore}/100`}
+          tone={a.bookChurnScore > 30 ? 'red' : 'default'}
         />
         <MetricCard
           label="Market Maker"
@@ -230,7 +229,7 @@ export function OrderBookPanel({ tokenId, marketTitle }: OrderBookPanelProps) {
       {/* Volatility & Execution */}
       <div className="grid gap-2 grid-cols-2 sm:grid-cols-4">
         <MetricCard label="Realized Vol" value={`${a.realizedVolatility.toFixed(2)}%`} />
-        <MetricCard label="Implied Vol" value={`${a.impliedVolatility.toFixed(2)}%`} />
+        <MetricCard label="Liq Stress" value={`${a.liquidityStressProxy.toFixed(2)}%`} />
         <MetricCard label="Vol Forecast" value={`${a.volatilityForecast.toFixed(2)}%`} />
         <MetricCard
           label="Liquidity Δ"
@@ -240,11 +239,10 @@ export function OrderBookPanel({ tokenId, marketTitle }: OrderBookPanelProps) {
       </div>
 
       {/* Trade Stats */}
-      <div className="grid gap-2 grid-cols-2 sm:grid-cols-4">
+      <div className="grid gap-2 grid-cols-1 sm:grid-cols-3">
         <MetricCard label="Trades" value={formatNumber(a.tradeCount, 0)} />
         <MetricCard label="Avg Trade Size" value={formatNumber(a.avgTradeSize, 1)} />
         <MetricCard label="Orders/min" value={a.ordersPerMinute.toFixed(1)} />
-        <MetricCard label="Hidden Liq" value={formatNumber(a.hiddenLiquidityEstimate, 0)} />
       </div>
 
       {/* Execution Speed & Cancellations */}

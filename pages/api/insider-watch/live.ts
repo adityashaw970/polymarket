@@ -1,6 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
 
-import { getLargeVolumePoller } from '@/live-insider-poller'
+import { getLargeVolumePoller, getRecentLargeBuys } from '@/live-insider-poller'
 import { LARGE_VOLUME_DEFAULTS } from '@/constants'
 import type { LargeTrade } from '@/types'
 
@@ -47,8 +47,13 @@ export default function handler(req: NextApiRequest, res: NextApiResponse) {
   res.write('retry: 3000\n\n')
 
   // The shared poller floor may be lower than ours (another subscriber wants
-  // smaller trades), so filter to this connection's exact threshold.
+  // smaller trades), so filter to this connection's exact threshold. BUY only:
+  // a SELL in a prediction market presupposes an earlier BUY, so buys are the
+  // entry signal — sells are never streamed.
+  let closed = false
   const sendTrade = (trade: LargeTrade) => {
+    if (closed) return // the async backfill may resolve after the client left
+    if (trade.side !== 'BUY') return
     if (trade.sharesTraded < minShares) return
     res.write(`event: trade\ndata: ${JSON.stringify(trade)}\n\n`)
   }
@@ -56,11 +61,26 @@ export default function handler(req: NextApiRequest, res: NextApiResponse) {
   poller.on('trade', sendTrade)
   poller.addSubscriber()
 
+  // Backfill: replay RECENT large BUYs so the panel shows PAST fills on connect,
+  // not just ones observed after this SSE connection opened. Oldest-first, so
+  // the client's prepend leaves the newest on top. Route-level and independent
+  // of the poller's dedupe set, so it never suppresses live emission to other
+  // subscribers; the client dedupes any overlap by row key.
+  void getRecentLargeBuys(minShares, {})
+    .then((history) => {
+      for (const trade of history) sendTrade(trade)
+    })
+    .catch(() => {
+      // Honest: a failed backfill just means no history this connection — the
+      // live stream still flows. Never fabricate past trades.
+    })
+
   const heartbeat = setInterval(() => {
     res.write(': heartbeat\n\n')
   }, 15_000)
 
   req.on('close', () => {
+    closed = true
     clearInterval(heartbeat)
     poller.off('trade', sendTrade)
     poller.removeSubscriber()

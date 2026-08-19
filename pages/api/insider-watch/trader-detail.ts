@@ -2,7 +2,7 @@ import type { NextApiRequest, NextApiResponse } from 'next'
 
 import { cache } from '@/cache'
 import { polymarketAPI } from '@/polymarket-api'
-import { downsamplePnLSeries } from '@/insider-pnl-analyzer'
+import { analyzeRealPnLCurve, downsamplePnLSeries } from '@/insider-pnl-analyzer'
 import {
   calculateWinRate,
   createErrorResponse,
@@ -43,9 +43,19 @@ const WINDOWS: Record<Window, { interval: '1d' | '1w' | '1m'; fidelity: '1h' | '
   '1m': { interval: '1m', fidelity: '1d' },
 }
 
+// Raw graph-shape stats for one window, measured on the window-rebased
+// cumulative-P&L curve. NO score — just the three properties the orderbook
+// surfaces so the reader can judge the shape themselves.
+export interface WindowShapeMetrics {
+  positiveRatio: number // 0-1: fraction of the window spent at/above where it began
+  maxDrawdown: number // 0-1: worst peak-to-trough dip within the window
+  slopeAngleDeg: number // 0-90: steepness of the climb in normalized space
+}
+
 export interface TraderWindow {
   netPnl: number // net P&L accumulated within the window (rebased last − first)
   spark: number[] // downsampled window-rebased cumulative-P&L values
+  metrics: WindowShapeMetrics | null // null when the window has < 2 samples
 }
 
 export interface TraderDetail {
@@ -71,10 +81,24 @@ function rebaseAndSpark(series: PnLPoint[]): TraderWindow {
   const pts = series
     .filter((p) => Number.isFinite(p.t) && Number.isFinite(p.p) && p.t > 0)
     .sort((a, b) => a.t - b.t)
-  if (pts.length === 0) return { netPnl: 0, spark: [] }
+  if (pts.length === 0) return { netPnl: 0, spark: [], metrics: null }
   const base = pts[0].p
   const rebased = pts.map((p) => ({ t: p.t, p: p.p - base }))
-  return { netPnl: rebased[rebased.length - 1].p, spark: downsamplePnLSeries(rebased, 40) }
+  // Shape stats read off the window-rebased curve itself — positive %, max
+  // drawdown, slope angle — with NO score derived from them. Needs ≥2 samples
+  // to be meaningful; otherwise null so the UI shows an honest "—".
+  const metrics: WindowShapeMetrics | null =
+    rebased.length >= 2
+      ? (() => {
+          const m = analyzeRealPnLCurve(rebased)
+          return {
+            positiveRatio: m.positiveRatio,
+            maxDrawdown: m.maxDrawdown,
+            slopeAngleDeg: m.slopeAngleDeg,
+          }
+        })()
+      : null
+  return { netPnl: rebased[rebased.length - 1].p, spark: downsamplePnLSeries(rebased, 40), metrics }
 }
 
 /**

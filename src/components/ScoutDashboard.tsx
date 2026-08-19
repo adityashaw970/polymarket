@@ -9,6 +9,7 @@ import { OrderBookPanel } from './OrderBookPanel'
 import { EventHolders } from './EventHolders'
 import { NewJoinersScout } from './NewJoinersScout'
 import { InsiderWatchPanel } from './InsiderWatchPanel'
+import { BigHoldersPanel } from './BigHoldersPanel'
 import { ProvenWinnersPanel } from './ProvenWinnersPanel'
 import { ArbitragePanel } from './ArbitragePanel'
 import {
@@ -320,6 +321,8 @@ export function ScoutDashboard() {
       />
 
       <InsiderWatchPanel onTraderClick={(wallet) => setSelectedWallet(wallet)} />
+
+      <BigHoldersPanel onTraderClick={(wallet) => setSelectedWallet(wallet)} />
 
       <ProvenWinnersPanel onTraderClick={(wallet) => setSelectedWallet(wallet)} />
 

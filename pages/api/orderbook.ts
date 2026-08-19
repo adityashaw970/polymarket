@@ -274,8 +274,12 @@ export default async function handler(
     const snapshotKey = `ob-snapshot:${tokenId}`
     const previousSnapshot = cache.get<ReturnType<typeof createOrderBookSnapshot>>(snapshotKey)
 
+    const conditionId = queryConditionId || book.conditionId
+    const clobMarket = conditionId ? await polymarketAPI.getClobMarket(conditionId) : null
+    const minTickSize = clobMarket?.minTickSize ?? 0.001
+
     // Compute analytics
-    const analytics = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot)
+    const analytics = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot, minTickSize)
 
     // Store current snapshot for next comparison
     const currentSnapshot = createOrderBookSnapshot(book)

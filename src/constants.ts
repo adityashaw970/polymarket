@@ -251,3 +251,32 @@ export const LARGE_VOLUME_DEFAULTS = {
 // User-selectable share-count thresholds for the live analyser.
 export const LARGE_VOLUME_SHARE_THRESHOLDS = [10_000, 50_000, 100_000] as const;
 
+// ============================================================================
+// BIG HOLDINGS SCANNER
+// ============================================================================
+// Ranks wallets by the CURRENT VALUE of their position in an individual market
+// (shares held × current outcome price), swept across the biggest markets by
+// volume. Unlike the live large-volume watch — which only surfaces a wallet
+// when a SINGLE fill clears the share threshold — this catches wallets that
+// quietly accumulated a large position through many small buys. Value is real
+// (holders' `amount` × Gamma `outcomePrices`), never fabricated.
+
+// User-selectable position-VALUE thresholds (USD). The panel filters the scan
+// to the requested floor; $10k is the smallest (== FLOOR_VALUE below).
+export const BIG_HOLDER_VALUE_THRESHOLDS = [10_000, 50_000, 100_000, 250_000] as const;
+
+// User-selectable sweep depths (how many top-volume markets to scan).
+export const BIG_HOLDER_SCAN_DEPTHS = [100, 250, 500] as const;
+
+export const BIG_HOLDER_DEFAULTS = {
+  FLOOR_VALUE: 10_000, // accumulate every (wallet,market) at/above this; filter to minValue per response
+  DEFAULT_MIN_VALUE: 50_000, // default position-value floor shown in the panel
+  DEFAULT_SCAN: 250, // default markets swept per scan
+  MAX_SCAN: 500, // hard cap on sweep depth
+  HOLDERS_PER_MARKET: 300, // top holders pulled per market (by amount, desc)
+  CONCURRENCY: 4, // concurrent market-holder fetches per warm batch
+  REQUEST_BUDGET_MS: 50_000, // stop scanning new markets past this into the 60s route budget
+  REFRESH_MS: 5 * 60 * 1000, // rebuild a completed scan after this long so values stay fresh
+  STATE_TTL: 30 * 60 * 1000, // in-memory scan-state lifetime
+} as const;
+

@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { APIResponse, LargeTrade } from '../types'
 import { LARGE_VOLUME_SHARE_THRESHOLDS } from '../constants'
-import { formatCurrency, formatDate, formatDaysAgo, formatNumber, formatPercent } from '../utils'
+import { formatCurrency, formatDate, formatDaysAgo, formatNumber } from '../utils'
 
 interface InsiderWatchPanelProps {
   onTraderClick?: (wallet: string) => void
@@ -166,9 +166,14 @@ export function InsiderWatchPanel({ onTraderClick }: InsiderWatchPanelProps) {
     }
   }, [minShares])
 
-  // Defensive client-side re-filter: only ever show fills at/above the selected
-  // threshold, newest first (matches the buffer order).
-  const visible = useMemo(() => trades.filter((t) => t.sharesTraded >= minShares), [trades, minShares])
+  // Defensive client-side re-filter: only ever show BUY fills at/above the
+  // selected threshold, newest first (matches the buffer order). Sells are
+  // hidden — in a prediction market a sell presupposes an earlier buy, so buys
+  // are the true entry signal (the stream is already BUY-only server-side).
+  const visible = useMemo(
+    () => trades.filter((t) => t.sharesTraded >= minShares && t.side === 'BUY'),
+    [trades, minShares],
+  )
   const total = visible.length
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
   const pageTrades = visible.slice(offset, offset + PAGE_SIZE)
@@ -237,8 +242,10 @@ export function InsiderWatchPanel({ onTraderClick }: InsiderWatchPanelProps) {
             </span>
           </div>
           <p className="mt-1 text-xs text-slate-400">
-            Real-time feed of every large fill on Polymarket, filtered by share size. Expand any trade for the
-            trader&apos;s real win rate, join date, prediction count and P&amp;L graphs.
+            Real-time feed of large <span className="font-semibold text-emerald-300">BUYs</span> on Polymarket —
+            previous and live — filtered by share size. Sells are hidden: a sell presupposes an earlier buy, so buys
+            are the entry signal. Expand any row for the trader&apos;s real join date, prediction count and
+            P&amp;L graphs.
           </p>
         </div>
 
@@ -292,7 +299,7 @@ export function InsiderWatchPanel({ onTraderClick }: InsiderWatchPanelProps) {
         <div className="text-xs text-slate-400">
           {total > 0 ? (
             <>
-              <span className="font-semibold text-white">{formatNumber(total)}</span> large trade{total === 1 ? '' : 's'}{' '}
+              <span className="font-semibold text-white">{formatNumber(total)}</span> large buy{total === 1 ? '' : 's'}{' '}
               buffered · showing {offset + 1}–{Math.min(offset + PAGE_SIZE, total)}
             </>
           ) : (
@@ -340,7 +347,7 @@ export function InsiderWatchPanel({ onTraderClick }: InsiderWatchPanelProps) {
                 <div className="h-8 w-8 rounded-full border border-sky-400/20 bg-sky-400/10 flex items-center justify-center text-sky-300 mb-2 animate-spin">
                   ⚡
                 </div>
-                <div>Watching Polymarket for large trades…</div>
+                <div>Watching Polymarket for large buys…</div>
                 <div className="mt-1 text-xs text-slate-500">
                   {isPaused
                     ? 'Stream is currently paused.'
@@ -365,11 +372,7 @@ export function InsiderWatchPanel({ onTraderClick }: InsiderWatchPanelProps) {
               >
                 {/* Compact row */}
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-2.5">
-                  <span
-                    className={`inline-flex items-center rounded-md px-2 py-0.5 text-xs font-bold ${
-                      trade.side === 'BUY' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
-                    }`}
-                  >
+                  <span className="inline-flex items-center rounded-md bg-emerald-500/20 px-2 py-0.5 text-xs font-bold text-emerald-300">
                     {trade.side} {trade.outcome}
                   </span>
                   <span className="text-sm font-bold text-white">
@@ -456,12 +459,7 @@ export function InsiderWatchPanel({ onTraderClick }: InsiderWatchPanelProps) {
                         </div>
 
                         {/* Real stats */}
-                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
-                          <div className="rounded-xl border border-white/10 bg-white/5 p-2.5 text-center">
-                            <div className="text-[10px] uppercase text-slate-400">Win rate</div>
-                            <div className="mt-1 text-base font-bold text-white">{formatPercent(detail.data.winRate, 0)}</div>
-                            <div className="text-[10px] text-slate-500">settled mkts</div>
-                          </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                           <div className="rounded-xl border border-white/10 bg-white/5 p-2.5 text-center">
                             <div className="text-[10px] uppercase text-slate-400">Predictions</div>
                             <div className="mt-1 text-base font-bold text-white">{formatNumber(detail.data.predictions, 0)}</div>

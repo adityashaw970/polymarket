@@ -50,7 +50,11 @@ async function fetchOrderbookAnalytics(
     const snapshotKey = `ob-snapshot:${tokenId}`
     const previousSnapshot = cache.get<ReturnType<typeof createOrderBookSnapshot>>(snapshotKey)
 
-    const analytics = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot)
+    const conditionId = market.conditionId || market.id
+    const clobMarket = conditionId ? await polymarketAPI.getClobMarket(conditionId) : null
+    const minTickSize = clobMarket?.minTickSize ?? 0.001
+
+    const analytics = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot, minTickSize)
 
     // Store snapshot for next diff
     cache.set(snapshotKey, createOrderBookSnapshot(book), 600_000)
@@ -163,27 +167,25 @@ interface OrderBookAnalyticsGrouped {
     description: string
   }
   patterns: {
-    spoofingScore: number
+    bookChurnScore: number
     marketMakerScore: number
-    spoofingRisk: string
+    bookChurnRisk: string
     marketMakerPresence: string
   }
   prediction: {
-    nextTickUpProbability: number
-    nextTickDownProbability: number
+    compositeImbalanceScore: number
     bias: string
     confidence: string
   }
   volatility: {
     realized: number
-    implied: number
+    liquidityStressProxy: number
     forecast: number
     regime: string
   }
   liquidity: {
     score: number
     change: number
-    hiddenLiquidityEstimate: number
     assessment: string
   }
   cancellations: {
@@ -194,10 +196,10 @@ interface OrderBookAnalyticsGrouped {
 }
 
 function groupAnalytics(a: OrderBookAnalytics): OrderBookAnalyticsGrouped {
-  // Spoofing risk label
-  const spoofRisk =
-    a.spoofingScore >= 70 ? 'HIGH' :
-    a.spoofingScore >= 40 ? 'MEDIUM' : 'LOW'
+  // Book churn risk label
+  const churnRisk =
+    a.bookChurnScore >= 70 ? 'HIGH' :
+    a.bookChurnScore >= 40 ? 'MEDIUM' : 'LOW'
 
   // Market maker presence
   const mmPresence =
@@ -205,7 +207,7 @@ function groupAnalytics(a: OrderBookAnalytics): OrderBookAnalyticsGrouped {
     a.marketMakerScore >= 40 ? 'MODERATE' : 'WEAK'
 
   // Price direction bias
-  const upProb = a.nextTickUpProbability
+  const upProb = a.compositeImbalanceScore / 100
   const bias = upProb > 0.6 ? 'BULLISH' : upProb < 0.4 ? 'BEARISH' : 'NEUTRAL'
   const conf = Math.abs(upProb - 0.5) > 0.15 ? 'HIGH' : Math.abs(upProb - 0.5) > 0.07 ? 'MEDIUM' : 'LOW'
 
@@ -279,27 +281,25 @@ function groupAnalytics(a: OrderBookAnalytics): OrderBookAnalyticsGrouped {
       description: 'Orders >2 standard deviations above mean size',
     },
     patterns: {
-      spoofingScore: a.spoofingScore,
+      bookChurnScore: a.bookChurnScore,
       marketMakerScore: a.marketMakerScore,
-      spoofingRisk: spoofRisk,
+      bookChurnRisk: churnRisk,
       marketMakerPresence: mmPresence,
     },
     prediction: {
-      nextTickUpProbability: a.nextTickUpProbability,
-      nextTickDownProbability: a.nextTickDownProbability,
+      compositeImbalanceScore: a.compositeImbalanceScore,
       bias,
       confidence: conf,
     },
     volatility: {
       realized: a.realizedVolatility,
-      implied: a.impliedVolatility,
+      liquidityStressProxy: a.liquidityStressProxy,
       forecast: a.volatilityForecast,
       regime: volRegime,
     },
     liquidity: {
       score: a.liquidityScore,
       change: a.liquidityChange,
-      hiddenLiquidityEstimate: a.hiddenLiquidityEstimate,
       assessment: liqAssess,
     },
     cancellations: {
