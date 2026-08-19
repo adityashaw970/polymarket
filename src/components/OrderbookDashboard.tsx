@@ -228,10 +228,10 @@ function ScoreBar({ label, score, max = 100, color }: { label: string; score: nu
 // ── Slippage table ────────────────────────────────────────────────────────────
 function SlippageTable({ a }: { a: OrderBookAnalytics }) {
   const rows = [
-    { size: '$100', buy: a.slippage100, sell: a.sellSlippage100 },
-    { size: '$500', buy: a.slippage500, sell: a.sellSlippage500 },
-    { size: '$1K', buy: a.slippage1000, sell: a.sellSlippage1000 },
-    { size: '$5K', buy: a.slippage5000, sell: a.sellSlippage5000 },
+    { size: '$100', buy: a.slippage100, buyFill: a.slippage100FillRatio, sell: a.sellSlippage100, sellFill: a.sellSlippage100FillRatio },
+    { size: '$500', buy: a.slippage500, buyFill: a.slippage500FillRatio, sell: a.sellSlippage500, sellFill: a.sellSlippage500FillRatio },
+    { size: '$1K', buy: a.slippage1000, buyFill: a.slippage1000FillRatio, sell: a.sellSlippage1000, sellFill: a.sellSlippage1000FillRatio },
+    { size: '$5K', buy: a.slippage5000, buyFill: a.slippage5000FillRatio, sell: a.sellSlippage5000, sellFill: a.sellSlippage5000FillRatio },
   ]
   return (
     <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
@@ -240,13 +240,22 @@ function SlippageTable({ a }: { a: OrderBookAnalytics }) {
         <span>Size</span><span className="text-right text-emerald-400">▲ Buy</span><span className="text-right text-rose-400">▼ Sell</span>
       </div>
       {rows.map((r, i) => {
-        const buyBad = r.buy > 2
-        const sellBad = r.sell > 2
+        const buyBad = r.buy > 2 || (r.buyFill != null && r.buyFill < 0.99)
+        const sellBad = r.sell > 2 || (r.sellFill != null && r.sellFill < 0.99)
+
+        const fmtVal = (val: number, fill?: number) => {
+          if (fill != null && fill < 0.999) {
+            const fillPct = (fill * 100).toFixed(0)
+            return `${fmt(val, 1)}% (${fillPct}% fillable)`
+          }
+          return `${fmt(val, 3)}%`
+        }
+
         return (
-          <div key={i} className="grid grid-cols-3 gap-x-3 text-sm font-mono py-1.5 border-t border-white/5">
+          <div key={i} className="grid grid-cols-3 gap-x-3 text-sm font-mono py-1.5 border-t border-white/5 items-center">
             <span className="text-slate-200 font-semibold">{r.size}</span>
-            <span className={`text-right font-bold ${buyBad ? 'text-rose-400' : 'text-emerald-300'}`}>{fmt(r.buy, 3)}%</span>
-            <span className={`text-right font-bold ${sellBad ? 'text-rose-400' : 'text-emerald-300'}`}>{fmt(r.sell, 3)}%</span>
+            <span className={`text-right font-bold ${buyBad ? 'text-rose-400' : 'text-emerald-300'}`}>{fmtVal(r.buy, r.buyFill)}</span>
+            <span className={`text-right font-bold ${sellBad ? 'text-rose-400' : 'text-emerald-300'}`}>{fmtVal(r.sell, r.sellFill)}</span>
           </div>
         )
       })}

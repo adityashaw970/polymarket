@@ -209,12 +209,20 @@ export interface OrderBookAnalytics {
   slippage500: number;
   slippage1000: number;
   slippage5000: number;
+  slippage100FillRatio: number;
+  slippage500FillRatio: number;
+  slippage1000FillRatio: number;
+  slippage5000FillRatio: number;
 
   // Sell-side slippage (walking bids down)
   sellSlippage100: number;
   sellSlippage500: number;
   sellSlippage1000: number;
   sellSlippage5000: number;
+  sellSlippage100FillRatio: number;
+  sellSlippage500FillRatio: number;
+  sellSlippage1000FillRatio: number;
+  sellSlippage5000FillRatio: number;
 
   // Order flow
   netOrderFlow: number;

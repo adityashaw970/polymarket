@@ -51,19 +51,19 @@ export function computeOrderBookAnalytics(
   const bidDepth10 = book.bids.slice(0, 10).reduce((s, l) => s + l.price * l.size, 0)
   const askDepth10 = book.asks.slice(0, 10).reduce((s, l) => s + l.price * l.size, 0)
 
-  const supportLevels = calcSupportResistance(book.bids)
-  const resistanceLevels = calcSupportResistance(book.asks)
+  const supportLevels = calcSupportResistance(book.bids, tickSize)
+  const resistanceLevels = calcSupportResistance(book.asks, tickSize)
 
   // Slippage: buy side walks asks ascending (asks[0]=best/lowest, so we walk upward)
   // Sell side walks bids descending (bids[0]=best/highest, so we walk downward)
-  const slippage100 = calcBuySlippage(book.asks, 100)
-  const slippage500 = calcBuySlippage(book.asks, 500)
-  const slippage1000 = calcBuySlippage(book.asks, 1000)
-  const slippage5000 = calcBuySlippage(book.asks, 5000)
-  const sellSlippage100 = calcSellSlippage(book.bids, 100)
-  const sellSlippage500 = calcSellSlippage(book.bids, 500)
-  const sellSlippage1000 = calcSellSlippage(book.bids, 1000)
-  const sellSlippage5000 = calcSellSlippage(book.bids, 5000)
+  const b100 = calcBuySlippage(book.asks, 100)
+  const b500 = calcBuySlippage(book.asks, 500)
+  const b1000 = calcBuySlippage(book.asks, 1000)
+  const b5000 = calcBuySlippage(book.asks, 5000)
+  const s100 = calcSellSlippage(book.bids, 100)
+  const s500 = calcSellSlippage(book.bids, 500)
+  const s1000 = calcSellSlippage(book.bids, 1000)
+  const s5000 = calcSellSlippage(book.bids, 5000)
 
   const orderFlow = calcNetOrderFlow(recentTrades)
   const whaleData = calcWhaleActivity(recentTrades)
@@ -135,14 +135,23 @@ export function computeOrderBookAnalytics(
     supportLevels,
     resistanceLevels,
 
-    slippage100,
-    slippage500,
-    slippage1000,
-    slippage5000,
-    sellSlippage100,
-    sellSlippage500,
-    sellSlippage1000,
-    sellSlippage5000,
+    slippage100: b100.slippagePercent,
+    slippage500: b500.slippagePercent,
+    slippage1000: b1000.slippagePercent,
+    slippage5000: b5000.slippagePercent,
+    slippage100FillRatio: b100.fillRatio,
+    slippage500FillRatio: b500.fillRatio,
+    slippage1000FillRatio: b1000.fillRatio,
+    slippage5000FillRatio: b5000.fillRatio,
+
+    sellSlippage100: s100.slippagePercent,
+    sellSlippage500: s500.slippagePercent,
+    sellSlippage1000: s1000.slippagePercent,
+    sellSlippage5000: s5000.slippagePercent,
+    sellSlippage100FillRatio: s100.fillRatio,
+    sellSlippage500FillRatio: s500.fillRatio,
+    sellSlippage1000FillRatio: s1000.fillRatio,
+    sellSlippage5000FillRatio: s5000.fillRatio,
 
     netOrderFlow: orderFlow.netFlow,
     buyVolume: orderFlow.buyVolume,
@@ -267,15 +276,13 @@ function calcWeightedMidPrice(bestBid: number, bestAsk: number, bidSize: number,
   return (bestBid * askSize + bestAsk * bidSize) / total
 }
 
-function calcSupportResistance(levels: PriceLevel[]): PriceSizeLevel[] {
+function calcSupportResistance(levels: PriceLevel[], tickSize: number = 0.001): PriceSizeLevel[] {
   if (levels.length === 0) return []
-  const prices = levels.map(l => l.price)
-  const range = Math.max(...prices) - Math.min(...prices)
-  const bucketSize = range > 0 ? range / 20 : 0.01  // ~20 buckets across the range
+  const round = (p: number) => Math.round(p / tickSize) * tickSize
 
   const clusters = new Map<number, number>()
   for (const level of levels) {
-    const bucket = Math.round(level.price / bucketSize) * bucketSize
+    const bucket = round(level.price)
     clusters.set(bucket, (clusters.get(bucket) ?? 0) + level.size)
   }
 
@@ -291,8 +298,8 @@ function calcSupportResistance(levels: PriceLevel[]): PriceSizeLevel[] {
 }
 
 // Buy slippage: walk asks from lowest (best) upward
-function calcBuySlippage(asks: AnyLevel[], orderSizeUsd: number): number {
-  if (asks.length === 0 || orderSizeUsd <= 0) return 0
+function calcBuySlippage(asks: AnyLevel[], orderSizeUsd: number): { slippagePercent: number; fillRatio: number } {
+  if (asks.length === 0 || orderSizeUsd <= 0) return { slippagePercent: 0, fillRatio: 0 }
 
   // asks[0] is the best (lowest) ask — walk ascending
   const bestAsk = asks[0].price
@@ -315,14 +322,19 @@ function calcBuySlippage(asks: AnyLevel[], orderSizeUsd: number): number {
     }
   }
 
-  if (totalShares === 0) return 0
+  if (totalShares === 0) return { slippagePercent: 0, fillRatio: 0 }
+  const filledUsd = orderSizeUsd - remaining
+  const fillRatio = orderSizeUsd > 0 ? filledUsd / orderSizeUsd : 0
   const avgFillPrice = totalCost / totalShares
-  return Math.max(0, ((avgFillPrice - bestAsk) / bestAsk) * 100)
+  return {
+    slippagePercent: Math.max(0, ((avgFillPrice - bestAsk) / bestAsk) * 100),
+    fillRatio,
+  }
 }
 
 // Sell slippage: walk bids from highest (best) downward
-function calcSellSlippage(bids: AnyLevel[], orderSizeUsd: number): number {
-  if (bids.length === 0 || orderSizeUsd <= 0) return 0
+function calcSellSlippage(bids: AnyLevel[], orderSizeUsd: number): { slippagePercent: number; fillRatio: number } {
+  if (bids.length === 0 || orderSizeUsd <= 0) return { slippagePercent: 0, fillRatio: 0 }
 
   // bids[0] is the best (highest) bid — walk descending
   const bestBid = bids[0].price
@@ -345,9 +357,14 @@ function calcSellSlippage(bids: AnyLevel[], orderSizeUsd: number): number {
     }
   }
 
-  if (totalShares === 0) return 0
+  if (totalShares === 0) return { slippagePercent: 0, fillRatio: 0 }
+  const filledUsd = orderSizeUsd - remaining
+  const fillRatio = orderSizeUsd > 0 ? filledUsd / orderSizeUsd : 0
   const avgFillPrice = totalRevenue / totalShares
-  return Math.max(0, ((bestBid - avgFillPrice) / bestBid) * 100)
+  return {
+    slippagePercent: Math.max(0, ((bestBid - avgFillPrice) / bestBid) * 100),
+    fillRatio,
+  }
 }
 
 

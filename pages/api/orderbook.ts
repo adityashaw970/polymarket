@@ -278,8 +278,10 @@ export default async function handler(
     const clobMarket = conditionId ? await polymarketAPI.getClobMarket(conditionId) : null
     const minTickSize = clobMarket?.minTickSize ?? 0.001
 
+    const tokenTrades = trades.filter(t => !t.asset || t.asset === tokenId)
+
     // Compute analytics
-    const analytics = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot, minTickSize)
+    const analytics = computeOrderBookAnalytics(book, tokenTrades, priceHistory, previousSnapshot, minTickSize)
 
     // Store current snapshot for next comparison
     const currentSnapshot = createOrderBookSnapshot(book)

@@ -54,7 +54,8 @@ async function fetchOrderbookAnalytics(
     const clobMarket = conditionId ? await polymarketAPI.getClobMarket(conditionId) : null
     const minTickSize = clobMarket?.minTickSize ?? 0.001
 
-    const analytics = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot, minTickSize)
+    const tokenTrades = trades.filter(t => !t.asset || t.asset === tokenId)
+    const analytics = computeOrderBookAnalytics(book, tokenTrades, priceHistory, previousSnapshot, minTickSize)
 
     // Store snapshot for next diff
     cache.set(snapshotKey, createOrderBookSnapshot(book), 600_000)

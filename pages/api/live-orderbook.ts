@@ -189,8 +189,14 @@ async function analyzeToken(
       return defaultResult
     }
 
+    const tokenTrades = trades.filter(t => {
+      if (t.asset) return t.asset === tokenId
+      if (t.outcomeIndex !== undefined) return t.outcomeIndex === outcomeIndex
+      return true
+    })
+
     const previousSnapshot = cache.get<ReturnType<typeof createOrderBookSnapshot>>(snapshotKey)
-    const analytics = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot, minTickSize)
+    const analytics = computeOrderBookAnalytics(book, tokenTrades, priceHistory, previousSnapshot, minTickSize)
     cache.set(snapshotKey, createOrderBookSnapshot(book), 600_000)
 
     return {

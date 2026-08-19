@@ -371,7 +371,13 @@ async function analyzeMarket(market: GammaMarket): Promise<TokenOrderbook[]> {
       const clobMarket = conditionId ? await polymarketAPI.getClobMarket(conditionId) : null
       const minTickSize = clobMarket?.minTickSize ?? 0.001
 
-      const raw = computeOrderBookAnalytics(book, trades, priceHistory, previousSnapshot, minTickSize)
+      const tokenTrades = trades.filter(t => {
+        if (t.asset) return t.asset === tokenId
+        if (t.outcomeIndex !== undefined) return t.outcomeIndex === idx
+        return true
+      })
+
+      const raw = computeOrderBookAnalytics(book, tokenTrades, priceHistory, previousSnapshot, minTickSize)
       const grouped = groupAnalytics(raw, book)
 
       // Save snapshot for next diff
