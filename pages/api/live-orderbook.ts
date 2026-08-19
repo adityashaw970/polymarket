@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
 import { polymarketAPI } from '../../polymarket-api'
 import { computeOrderBookAnalytics, createOrderBookSnapshot } from '@/orderbook-analytics'
+import { processToken, type TokenSignal } from '@/signal-pipeline'
 import { cache, CacheKeys, CACHE_TTL } from '../../cache'
 import { createSuccessResponse, createErrorResponse, pLimit } from '../../utils'
 import { APIResponse, GammaEvent, OrderBook, OrderBookAnalytics, CLOBPrice } from '../../types'
@@ -12,6 +13,18 @@ interface LiveTokenData {
   outcomeIndex: number
   outcomeName: string
   analytics: OrderBookAnalytics | null
+  /**
+   * The canonical trade decision: one gated score, its inputs, and the reason it
+   * cannot fire when it cannot. Null when the pipeline itself failed — which is
+   * different from "no signal" and is rendered differently.
+   */
+  signal: TokenSignal | null
+  /**
+   * Trades in this market the API labelled with neither an asset nor an outcome
+   * index, so they could not be attributed to a token. Surfaced rather than hidden:
+   * a non-zero value means this token's flow view is incomplete.
+   */
+  unattributedTrades: number
   bookSnapshot: {
     bids: { price: number; size: number }[]
     asks: { price: number; size: number }[]
@@ -50,11 +63,20 @@ export interface LiveOrderbookResponse {
     activeMarkets: number
     totalTokensAnalyzed: number
     hasLiveData: boolean
-    overallBidAskImbalance: number | null
-    overallCompositeImbalance: number | null
-    overallWhaleActivity: number | null
-    overallLiquidityScore: number | null
-    overallVolatilityForecast: number | null
+    /**
+     * MEAN ACROSS EVERY TOKEN IN THE EVENT — not a value for any one market.
+     *
+     * These were previously named `overall*` and rendered with the same labels as
+     * the per-token cards, which is why the page showed "Composite Imbalance 54"
+     * and "Composite Imbalance 45" side by side and looked self-contradicting. The
+     * numbers were never in conflict; the labels hid a change of scope. The prefix
+     * now carries the scope so a label cannot lose it.
+     */
+    eventAvgBidAskImbalance: number | null
+    eventAvgWhaleActivity: number | null
+    eventAvgVolatilityForecast: number | null
+    /** Tokens whose signal currently clears every risk gate. */
+    tokensClearingGates: number
   }
   tip: string
 }
@@ -129,6 +151,39 @@ async function tryFetchBook(tokenId: string): Promise<OrderBook | null> {
 
 
 
+/**
+ * How stale our copy of the book is, in ms.
+ *
+ * This is time since WE FETCHED IT, deliberately — not the venue's `timestamp`
+ * field. Those are different quantities and confusing them breaks the gate in both
+ * directions. `/book` returns the time the book LAST CHANGED: on a quiet market
+ * that reads 81s old while the copy in hand is perfectly current, which would veto
+ * every calm market as a "stale feed". And an unchanged book makes our copy MORE
+ * likely to still be accurate, not less.
+ *
+ * What the staleness gate protects against is acting on a book that may have moved
+ * since we looked, and only elapsed time since the fetch measures that.
+ */
+function copyAgeMs(receivedAt: number): number {
+  return Math.max(0, Date.now() - receivedAt)
+}
+
+/**
+ * How long the venue says the book has gone unchanged, ms — or null when the venue
+ * omitted a usable timestamp. Not staleness: this is a quiescence reading, useful
+ * for telling a dead market from a calm one. Kept separate so it can never be
+ * mistaken for the age of our copy again.
+ */
+function bookQuiescenceMs(book: OrderBook, receivedAt: number): number | null {
+  const venue = book.timestamp
+  if (!Number.isFinite(venue) || venue <= 0) return null
+  const age = receivedAt - venue
+  // A clock skewed into the future, or an implausibly old stamp, means the venue
+  // clock is unusable here — say so rather than reporting a fabricated number.
+  if (age < -5_000 || age > 24 * 60 * 60 * 1_000) return null
+  return Math.max(0, age)
+}
+
 /** Analyze a single token — wraps everything in try/catch to never throw. */
 async function analyzeToken(
   tokenId: string,
@@ -141,6 +196,8 @@ async function analyzeToken(
     outcomeIndex,
     outcomeName,
     analytics: null,
+    signal: null,
+    unattributedTrades: 0,
     bookSnapshot: null,
     hasLiveBook: false,
   }
@@ -172,6 +229,7 @@ async function analyzeToken(
     ])
 
     const book         = bookResult.status   === 'fulfilled' ? bookResult.value   : null
+    const receivedAt   = Date.now()
     const trades       = tradesResult.status === 'fulfilled' ? tradesResult.value : []
     const priceHistory = priceResult.status  === 'fulfilled' ? priceResult.value  : []
     const clobMarket   = clobMarketResult.status === 'fulfilled' ? clobMarketResult.value : null
@@ -189,21 +247,47 @@ async function analyzeToken(
       return defaultResult
     }
 
+    // Attribute each trade to exactly one token, or to none.
+    //
+    // This used to end in `return true`, which put any trade the API did not label
+    // into EVERY token's list — so one trade became two, its size was counted twice
+    // in the whale z-score, and the YES+NO whale panel showed it as two separate
+    // orders. An unattributable trade is now dropped from the per-token view rather
+    // than smeared across all of them; `unattributedTrades` reports how many, so a
+    // silent gap can never masquerade as a quiet market.
+    let unattributedTrades = 0
     const tokenTrades = trades.filter(t => {
       if (t.asset) return t.asset === tokenId
       if (t.outcomeIndex !== undefined) return t.outcomeIndex === outcomeIndex
-      return true
+      unattributedTrades++
+      return false
     })
 
     const previousSnapshot = cache.get<ReturnType<typeof createOrderBookSnapshot>>(snapshotKey)
     const analytics = computeOrderBookAnalytics(book, tokenTrades, priceHistory, previousSnapshot, minTickSize)
     cache.set(snapshotKey, createOrderBookSnapshot(book), 600_000)
 
+    // Persist, then score, then gate. This is also where the trade list gets
+    // deduped, so the signal never sees the same match twice under two names.
+    // Never allowed to break the dashboard: a storage or signal failure downgrades
+    // the response to analytics-only rather than failing the token.
+    let signal: TokenSignal | null = null
+    try {
+      signal = processToken(book, tokenTrades, {
+        bookAgeMs: copyAgeMs(receivedAt),
+        bookQuiescenceMs: bookQuiescenceMs(book, receivedAt),
+      })
+    } catch (err) {
+      console.error(`[analyzeToken] signal pipeline failed for ${tokenId}:`, err)
+    }
+
     return {
       tokenId,
       outcomeIndex,
       outcomeName,
       analytics,
+      signal,
+      unattributedTrades,
       bookSnapshot: {
         bids: book.bids.slice(0, 20),
         asks: book.asks.slice(0, 20),
@@ -433,11 +517,10 @@ export default async function handler(
         activeMarkets,
         totalTokensAnalyzed,
         hasLiveData,
-        overallBidAskImbalance: avgOf(a => a.bidAskImbalance),
-        overallCompositeImbalance: avgOf(a => a.compositeImbalanceScore),
-        overallWhaleActivity: avgOf(a => a.whaleActivity),
-        overallLiquidityScore: avgOf(a => a.liquidityScore),
-        overallVolatilityForecast: avgOf(a => a.volatilityForecast),
+        eventAvgBidAskImbalance: avgOf(a => a.bidAskImbalance),
+        eventAvgWhaleActivity: avgOf(a => a.whaleActivity),
+        eventAvgVolatilityForecast: avgOf(a => a.volatilityForecast),
+        tokensClearingGates: allTokens.filter(t => t.signal?.gates.pass).length,
       },
       tip: hasLiveData
         ? `Live data for ${totalTokensAnalyzed} token(s). Each market's tokens[] has full analytics.`

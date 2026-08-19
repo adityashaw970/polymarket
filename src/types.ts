@@ -71,7 +71,10 @@ export interface UserPosition {
 
 export interface UserTrade {
   proxyWallet: string;
+  /** Polymarket's auto-generated pseudonym, e.g. "Chilly-Jewelry". */
   userUsername?: string;
+  /** The display name the trader chose. Differs from the pseudonym on every wallet. */
+  traderName?: string;
   conditionId: string;
   marketId: string;
   marketTitle: string;
@@ -84,6 +87,29 @@ export interface UserTrade {
   hashId: string;
   asset?: string;
   outcomeIndex?: number;
+}
+
+/**
+ * The single label for a trader, everywhere.
+ *
+ * Polymarket gives every wallet two human-looking labels — a chosen `name` and an
+ * auto-generated `pseudonym` — and they differ on 100% of rows. Rendering one in a
+ * whale panel and the other in a holders panel is what made a single trader look
+ * like two people making the same trade. Route every trader label through this, so
+ * identity is the WALLET and the label is derived from it, never the reverse.
+ */
+export function traderLabel(t: {
+  proxyWallet: string
+  traderName?: string
+  userUsername?: string
+}): string {
+  const chosen = t.traderName?.trim()
+  // Polymarket substitutes "0xADDRESS-timestamp" as the name when a trader never set
+  // one; that is not a name, it is the wallet with noise appended.
+  const usable = chosen && !/^0x[0-9a-f]{40}-\d+$/i.test(chosen) ? chosen : undefined
+  return usable
+    ?? t.userUsername?.trim()
+    ?? `${t.proxyWallet.slice(0, 6)}…${t.proxyWallet.slice(-4)}`
 }
 
 export interface UserActivity {
@@ -199,30 +225,20 @@ export interface OrderBookAnalytics {
   askDepth10: number;
   bidLevels: number;
   askLevels: number;
+  /** Top-10 depth in USD counting only levels above the phantom floor. */
+  realBidDepthUsd: number;
+  realAskDepthUsd: number;
 
-  // Support/Resistance
-  supportLevels: PriceSizeLevel[];
-  resistanceLevels: PriceSizeLevel[];
-
-  // Slippage (buy side - walking asks up)
-  slippage100: number;
-  slippage500: number;
-  slippage1000: number;
-  slippage5000: number;
-  slippage100FillRatio: number;
-  slippage500FillRatio: number;
-  slippage1000FillRatio: number;
-  slippage5000FillRatio: number;
-
-  // Sell-side slippage (walking bids down)
-  sellSlippage100: number;
-  sellSlippage500: number;
-  sellSlippage1000: number;
-  sellSlippage5000: number;
-  sellSlippage100FillRatio: number;
-  sellSlippage500FillRatio: number;
-  sellSlippage1000FillRatio: number;
-  sellSlippage5000FillRatio: number;
+  /**
+   * Cost to enter and exit each size, in cents vs fair value.
+   *
+   * Replaces the eight slippage percentages. Unfillable sizes report null plus a
+   * reason instead of the whole-book VWAP dressed up as the cost of a size the
+   * book never had.
+   */
+  costLadder: TradeCostRung[];
+  /** Largest ladder rung that round-trips in full, USD. 0 when none does. */
+  maxTradeableUsd: number;
 
   // Order flow
   netOrderFlow: number;
@@ -230,18 +246,17 @@ export interface OrderBookAnalytics {
   sellVolume: number;
   tradeCount: number;
   avgTradeSize: number;
-  ordersPerMinute: number;
+  /** Trades printed in the last 60s. A fill rate, not an order-submission rate. */
+  tradesLastMinute: number;
 
   // Whale detection
   whaleOrders: WhaleOrder[];
+  /** Share of tape volume done by outlier-sized trades, 0-100. */
   whaleActivity: number;
-
-  // Pattern detection
-  bookChurnScore: number;
-  marketMakerScore: number;
-
-  // Signal composites
-  compositeImbalanceScore: number;
+  /** Trades the whale test ran on. Below the floor there is no reading at all. */
+  whaleSampleSize: number;
+  /** Why there is no whale reading. Set only when there isn't one. */
+  whaleGateReason?: string;
 
   // Volatility
   realizedVolatility: number;
@@ -249,19 +264,9 @@ export interface OrderBookAnalytics {
   volatilityForecast: number;
 
   // Liquidity
-  liquidityScore: number;
+  /** Cents to round-trip $100. Null when $100 cannot be round-tripped at all. */
+  roundTripCents100: number | null;
   liquidityChange: number;
-
-  // Cancellations
-  cancellationCount: number;
-  cancellationVolume: number;
-
-  // Order rate
-  newOrdersPerSecond: number;
-
-  // Execution speed
-  executionSpeedSeconds: number;
-  executionSpeedTradesPerSecond: number;
 }
 
 export interface VolumeBucket {
@@ -306,7 +311,58 @@ export interface WhaleOrder {
   price: number;
   size: number;
   timestamp: number;
-  zscore: number;
+  /**
+   * MODIFIED z-score — (size - median) / (1.4826 * MAD) — not the classical
+   * (size - mean) / stdDev, which is what produced the 8.0σ readings on a
+   * 100-trade tape.
+   *
+   * Two things were wrong with the classical version. It put the whale into its
+   * own baseline, so one enormous trade dragged up both the mean and the std-dev
+   * it was being measured against. And a "σ" on n samples cannot exceed
+   * (n-1)/sqrt(n) — 4.0σ at n=20, 9.9σ at n=100 — so 8.0σ off 100 trades was
+   * near the arithmetic ceiling, describing the length of the tape rather than
+   * the size of the trade. Median and MAD are unmoved by the outlier being
+   * tested, which is the whole point of using them.
+   *
+   * Still not a Gaussian tail probability: trade sizes are heavy-tailed. Read it
+   * as a robust ranking, and read `sizeVsMedian` for the plain-language version.
+   */
+  modifiedZ: number;
+  /** Size as a multiple of the median trade on the tape. */
+  sizeVsMedian: number;
+}
+
+/**
+ * What one round-trip at a given size actually costs, measured against fair value.
+ *
+ * This replaces the `slippage100/500/1000/5000` percentages, which reported the
+ * SAME number at every size on a thin book — 75.563% at $100, $500, $1k and $5k
+ * alike. The old walk consumed every level for every rung once the book was worth
+ * less than the request, so `avgFillPrice` collapsed to the whole-book VWAP: a
+ * constant, independent of order size, describing a $99 trade while labelled
+ * $5,000.
+ *
+ * Here an unfillable size gets `null` and a reason, never a number. Costs are in
+ * CENTS against fair value, because cents-per-share is what a signal's edge has to
+ * clear; a percentage of a 0.002 mid is not.
+ */
+export interface TradeCostRung {
+  /** Size this rung quotes, USD. */
+  sizeUsd: number;
+  /** Cents worse than fair value to BUY this size. Null when not fully fillable. */
+  buyCostCents: number | null;
+  /** Cents worse than fair value to SELL this size. Null when not fully fillable. */
+  sellCostCents: number | null;
+  /** Ask VWAP minus bid VWAP, cents — the hurdle. Null if either leg fails. */
+  roundTripCents: number | null;
+  /** Share of `sizeUsd` that real (non-phantom) ask depth can absorb, 0-1. */
+  buyFillRatio: number;
+  /** Share of `sizeUsd` that real (non-phantom) bid depth can absorb, 0-1. */
+  sellFillRatio: number;
+  /** True only when BOTH legs fill essentially in full. */
+  tradeable: boolean;
+  /** Why this size cannot be round-tripped. Always set when `tradeable` is false. */
+  reason?: string;
 }
 
 export interface OrderBookSnapshot {

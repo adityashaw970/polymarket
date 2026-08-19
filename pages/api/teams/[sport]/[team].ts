@@ -3,7 +3,7 @@ import { polymarketAPI } from '../../../../polymarket-api'
 import { computeOrderBookAnalytics, createOrderBookSnapshot } from '@/orderbook-analytics'
 import { cache } from '../../../../cache'
 import { createSuccessResponse, createErrorResponse, pLimit } from '../../../../utils'
-import { APIResponse, GammaEvent, GammaMarket, OrderBookAnalytics } from '../../../../types'
+import { APIResponse, GammaEvent, GammaMarket, OrderBookAnalytics, TradeCostRung, WhaleOrder } from '../../../../types'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -143,8 +143,8 @@ interface OrderBookAnalyticsGrouped {
     askDepth10: number
     bidLevels: number
     askLevels: number
-    supportLevels: unknown[]
-    resistanceLevels: unknown[]
+    realBidDepthUsd: number
+    realAskDepthUsd: number
   }
   orderFlow: {
     netOrderFlow: number
@@ -152,31 +152,20 @@ interface OrderBookAnalyticsGrouped {
     sellVolume: number
     tradeCount: number
     avgTradeSize: number
-    ordersPerMinute: number
-    newOrdersPerSecond: number
-    executionSpeedSeconds: number
-    executionSpeedTradesPerSecond: number
+    tradesLastMinute: number
   }
-  slippage: {
-    buy: { usd100: number; usd500: number; usd1000: number; usd5000: number }
-    sell: { usd100: number; usd500: number; usd1000: number; usd5000: number }
+  tradeCost: {
+    ladder: TradeCostRung[]
+    maxTradeableUsd: number
+    roundTripCents100: number | null
     description: string
   }
   whaleActivity: {
     score: number
-    orders: unknown[]
+    orders: WhaleOrder[]
+    sampleSize: number
+    gateReason?: string
     description: string
-  }
-  patterns: {
-    bookChurnScore: number
-    marketMakerScore: number
-    bookChurnRisk: string
-    marketMakerPresence: string
-  }
-  prediction: {
-    compositeImbalanceScore: number
-    bias: string
-    confidence: string
   }
   volatility: {
     realized: number
@@ -185,48 +174,29 @@ interface OrderBookAnalyticsGrouped {
     regime: string
   }
   liquidity: {
-    score: number
+    roundTripCents100: number | null
     change: number
     assessment: string
-  }
-  cancellations: {
-    count: number
-    volume: number
-    suspicionLevel: string
   }
 }
 
 function groupAnalytics(a: OrderBookAnalytics): OrderBookAnalyticsGrouped {
-  // Book churn risk label
-  const churnRisk =
-    a.bookChurnScore >= 70 ? 'HIGH' :
-    a.bookChurnScore >= 40 ? 'MEDIUM' : 'LOW'
-
-  // Market maker presence
-  const mmPresence =
-    a.marketMakerScore >= 70 ? 'STRONG' :
-    a.marketMakerScore >= 40 ? 'MODERATE' : 'WEAK'
-
-  // Price direction bias
-  const upProb = a.compositeImbalanceScore / 100
-  const bias = upProb > 0.6 ? 'BULLISH' : upProb < 0.4 ? 'BEARISH' : 'NEUTRAL'
-  const conf = Math.abs(upProb - 0.5) > 0.15 ? 'HIGH' : Math.abs(upProb - 0.5) > 0.07 ? 'MEDIUM' : 'LOW'
-
   // Volatility regime
   const volRegime =
     a.volatilityForecast > 10 ? 'HIGH_VOLATILITY' :
     a.volatilityForecast > 4 ? 'MODERATE_VOLATILITY' : 'LOW_VOLATILITY'
 
-  // Liquidity assessment
+  // Liquidity read off the measured round-trip cost. The old 0-100 `liquidityScore`
+  // was a weighted sum of depth, spread, level count and balance with hand-picked
+  // coefficients; cents-to-round-trip is the number a trade has to overcome.
+  const rt = a.roundTripCents100
   const liqAssess =
-    a.liquidityScore >= 70 ? 'EXCELLENT' :
-    a.liquidityScore >= 50 ? 'GOOD' :
-    a.liquidityScore >= 30 ? 'MODERATE' : 'THIN'
+    rt == null ? 'UNTRADEABLE' :
+    rt <= 0.5 ? 'EXCELLENT' :
+    rt <= 1.5 ? 'GOOD' :
+    rt <= 4 ? 'MODERATE' : 'THIN'
 
-  // Cancellation suspicion
-  const cancelSuspicion =
-    a.cancellationCount >= 10 ? 'HIGH' :
-    a.cancellationCount >= 3 ? 'MEDIUM' : 'LOW'
+  const topWhale = a.whaleOrders[0]
 
   return {
     spread: {
@@ -247,8 +217,8 @@ function groupAnalytics(a: OrderBookAnalytics): OrderBookAnalyticsGrouped {
       askDepth10: a.askDepth10,
       bidLevels: a.bidLevels,
       askLevels: a.askLevels,
-      supportLevels: a.supportLevels,
-      resistanceLevels: a.resistanceLevels,
+      realBidDepthUsd: a.realBidDepthUsd,
+      realAskDepthUsd: a.realAskDepthUsd,
     },
     orderFlow: {
       netOrderFlow: a.netOrderFlow,
@@ -256,41 +226,28 @@ function groupAnalytics(a: OrderBookAnalytics): OrderBookAnalyticsGrouped {
       sellVolume: a.sellVolume,
       tradeCount: a.tradeCount,
       avgTradeSize: a.avgTradeSize,
-      ordersPerMinute: a.ordersPerMinute,
-      newOrdersPerSecond: a.newOrdersPerSecond,
-      executionSpeedSeconds: a.executionSpeedSeconds,
-      executionSpeedTradesPerSecond: a.executionSpeedTradesPerSecond,
+      tradesLastMinute: a.tradesLastMinute,
     },
-    slippage: {
-      buy: {
-        usd100: a.slippage100,
-        usd500: a.slippage500,
-        usd1000: a.slippage1000,
-        usd5000: a.slippage5000,
-      },
-      sell: {
-        usd100: a.sellSlippage100,
-        usd500: a.sellSlippage500,
-        usd1000: a.sellSlippage1000,
-        usd5000: a.sellSlippage5000,
-      },
-      description: 'Slippage % relative to best price when walking the book',
+    tradeCost: {
+      ladder: a.costLadder,
+      maxTradeableUsd: a.maxTradeableUsd,
+      roundTripCents100: a.roundTripCents100,
+      description:
+        'Cents vs fair value to fill each size and to round-trip it. Null cost plus a ' +
+        'reason means real depth cannot fill that size.',
     },
     whaleActivity: {
       score: a.whaleActivity,
       orders: a.whaleOrders,
-      description: 'Orders >2 standard deviations above mean size',
-    },
-    patterns: {
-      bookChurnScore: a.bookChurnScore,
-      marketMakerScore: a.marketMakerScore,
-      bookChurnRisk: churnRisk,
-      marketMakerPresence: mmPresence,
-    },
-    prediction: {
-      compositeImbalanceScore: a.compositeImbalanceScore,
-      bias,
-      confidence: conf,
+      sampleSize: a.whaleSampleSize,
+      gateReason: a.whaleGateReason,
+      description:
+        a.whaleGateReason
+          ? a.whaleGateReason
+          : topWhale
+            ? `${a.whaleOrders.length} outlier trade(s) over ${a.whaleSampleSize} trades; largest ` +
+              `${topWhale.sizeVsMedian.toFixed(1)}x median`
+            : `No outlier-sized trades across ${a.whaleSampleSize} trades`,
     },
     volatility: {
       realized: a.realizedVolatility,
@@ -299,14 +256,9 @@ function groupAnalytics(a: OrderBookAnalytics): OrderBookAnalyticsGrouped {
       regime: volRegime,
     },
     liquidity: {
-      score: a.liquidityScore,
+      roundTripCents100: a.roundTripCents100,
       change: a.liquidityChange,
       assessment: liqAssess,
-    },
-    cancellations: {
-      count: a.cancellationCount,
-      volume: a.cancellationVolume,
-      suspicionLevel: cancelSuspicion,
     },
   }
 }

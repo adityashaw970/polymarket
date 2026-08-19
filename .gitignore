@@ -39,3 +39,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# signal store — local time-series, order audit trail and fills (node:sqlite).
+# Never commit: it contains real order and position history.
+/data/
+*.db
+*.db-wal
+*.db-shm

@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useCallback, useEffect, useState } from 'react'
-import { OrderBookAnalytics } from '../types'
+import { OrderbookRouteResult } from '../../pages/api/orderbook'
 import { APIResponse } from '../types'
 import { formatNumber, formatCurrency } from '../utils'
 
@@ -10,7 +10,7 @@ interface OrderBookPanelProps {
   marketTitle?: string
 }
 
-function MetricCard({ label, value, tone }: { label: string; value: string; tone?: 'green' | 'red' | 'sky' | 'amber' | 'default' }) {
+function MetricCard({ label, value, sub, tone }: { label: string; value: string; sub?: string; tone?: 'green' | 'red' | 'sky' | 'amber' | 'default' }) {
   const colors = {
     green: 'text-emerald-300',
     red: 'text-rose-300',
@@ -22,6 +22,7 @@ function MetricCard({ label, value, tone }: { label: string; value: string; tone
     <div className="rounded-2xl border border-white/10 bg-slate-950/60 p-3">
       <div className="text-[10px] uppercase tracking-[0.22em] text-slate-400">{label}</div>
       <div className={`mt-1 text-sm font-semibold ${colors[tone || 'default']}`}>{value}</div>
+      {sub && <div className="mt-0.5 text-[10px] text-slate-500">{sub}</div>}
     </div>
   )
 }
@@ -56,33 +57,58 @@ function DepthBar({ side, levels }: { side: 'bid' | 'ask'; levels: { price: numb
   )
 }
 
-function CompositeImbalanceGauge({ score }: { score: number }) {
-  const isUp = score > 50
+/**
+ * Cost to round-trip each size, in cents against fair value.
+ *
+ * Replaces four slippage percentages that reported the same number at every rung
+ * whenever the book was worth less than the order — the level-walk consumed every
+ * level for all four sizes, so all four printed the whole-book VWAP. A rung that
+ * cannot fill now shows why instead of a number.
+ */
+function CostLadder({ a }: { a: OrderbookRouteResult }) {
+  const cents = (v: number | null) => (v == null ? '—' : `${v.toFixed(2)}¢`)
+  const tone = (v: number | null) =>
+    v == null ? 'text-slate-600' : v > 4 ? 'text-rose-300' : v > 1.5 ? 'text-amber-300' : 'text-emerald-300'
 
   return (
     <div className="rounded-2xl border border-white/10 bg-slate-950/60 p-3">
-      <div className="text-[10px] uppercase tracking-[0.22em] text-slate-400">Composite Imbalance Score</div>
-      <div className="mt-2 flex items-center gap-3">
-        <div className="flex-1 h-3 rounded-full overflow-hidden bg-rose-400/20">
-          <div
-            className="h-full rounded-full bg-emerald-400/60 transition-all"
-            style={{ width: `${score}%` }}
-          />
-        </div>
-        <span className={`text-sm font-bold ${isUp ? 'text-emerald-300' : 'text-rose-300'}`}>
-          {score}/100
-        </span>
+      <div className="flex items-baseline gap-2">
+        <div className="text-[10px] uppercase tracking-[0.22em] text-slate-400">Cost to trade</div>
+        <div className="text-[10px] text-slate-500">cents vs fair value</div>
       </div>
-      <div className="mt-1 flex justify-between text-[10px] text-slate-500">
-        <span>Sell Pressure</span>
-        <span>Buy Pressure</span>
+      <div className="mt-2 grid grid-cols-[3rem_1fr_1fr_1fr] gap-x-2 text-[10px] uppercase tracking-wider text-slate-500">
+        <span>Size</span>
+        <span className="text-right text-emerald-400">Buy</span>
+        <span className="text-right text-rose-400">Sell</span>
+        <span className="text-right text-sky-400">Round trip</span>
+      </div>
+      {a.costLadder.map(r => (
+        <div key={r.sizeUsd} className="border-t border-white/5 py-1.5">
+          <div className="grid grid-cols-[3rem_1fr_1fr_1fr] gap-x-2 items-center font-mono text-xs">
+            <span className="text-slate-200">{r.sizeUsd >= 1000 ? `$${r.sizeUsd / 1000}K` : `$${r.sizeUsd}`}</span>
+            <span className={`text-right font-semibold ${tone(r.buyCostCents)}`}>{cents(r.buyCostCents)}</span>
+            <span className={`text-right font-semibold ${tone(r.sellCostCents)}`}>{cents(r.sellCostCents)}</span>
+            <span className={`text-right font-semibold ${tone(r.roundTripCents)}`}>{cents(r.roundTripCents)}</span>
+          </div>
+          {!r.tradeable && (
+            <div className="mt-1 flex items-start gap-1.5 text-[10px] leading-snug text-amber-300/80">
+              <span className="shrink-0">⚠</span>
+              <span>{r.reason ?? 'not fillable'}</span>
+            </div>
+          )}
+        </div>
+      ))}
+      <div className="mt-1.5 text-[10px] text-slate-500">
+        {a.maxTradeableUsd > 0
+          ? `Largest size this book round-trips in full: $${a.maxTradeableUsd.toLocaleString()}`
+          : 'This book cannot round-trip even $100'}
       </div>
     </div>
   )
 }
 
 export function OrderBookPanel({ tokenId, marketTitle }: OrderBookPanelProps) {
-  const [analytics, setAnalytics] = useState<OrderBookAnalytics | null>(null)
+  const [analytics, setAnalytics] = useState<OrderbookRouteResult | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -90,7 +116,7 @@ export function OrderBookPanel({ tokenId, marketTitle }: OrderBookPanelProps) {
     try {
       setLoading(true)
       const response = await fetch(`/api/orderbook?tokenId=${encodeURIComponent(tokenId)}`)
-      const json = (await response.json()) as APIResponse<OrderBookAnalytics>
+      const json = (await response.json()) as APIResponse<OrderbookRouteResult>
 
       if (!json.success) {
         throw new Error(json.error || 'Failed to fetch orderbook')
@@ -161,10 +187,10 @@ export function OrderBookPanel({ tokenId, marketTitle }: OrderBookPanelProps) {
         <MetricCard label="Midpoint" value={a.midpoint.toFixed(4)} tone="sky" />
       </div>
 
-      {/* Depth Visualization */}
+      {/* Depth ladder — real levels, nearest price first */}
       <div className="grid gap-4 lg:grid-cols-2">
-        <DepthBar side="bid" levels={a.supportLevels.map(l => ({ price: l.price, size: l.size }))} />
-        <DepthBar side="ask" levels={a.resistanceLevels.map(l => ({ price: l.price, size: l.size }))} />
+        <DepthBar side="bid" levels={a.book.bids} />
+        <DepthBar side="ask" levels={a.book.asks} />
       </div>
 
       {/* Imbalance & Flow */}
@@ -183,50 +209,27 @@ export function OrderBookPanel({ tokenId, marketTitle }: OrderBookPanelProps) {
         <MetricCard label="Sell Volume" value={formatCurrency(a.sellVolume)} tone="red" />
       </div>
 
-      {/* Depth Numbers */}
-      <div className="grid gap-2 grid-cols-2 sm:grid-cols-4">
-        <MetricCard label="Total Bid Size" value={formatNumber(a.totalBidSize, 0)} />
-        <MetricCard label="Total Ask Size" value={formatNumber(a.totalAskSize, 0)} />
-        <MetricCard label="Bid Depth (5)" value={formatNumber(a.bidDepth5, 0)} />
-        <MetricCard label="Ask Depth (5)" value={formatNumber(a.askDepth5, 0)} />
-      </div>
-
-      {/* Slippage */}
-      <div className="grid gap-2 grid-cols-2 sm:grid-cols-4">
-        <MetricCard label="Slippage $100" value={`${a.slippage100.toFixed(3)}%`} tone={a.slippage100 > 1 ? 'red' : 'default'} />
-        <MetricCard label="Slippage $500" value={`${a.slippage500.toFixed(3)}%`} tone={a.slippage500 > 2 ? 'red' : 'default'} />
-        <MetricCard label="Slippage $1K" value={`${a.slippage1000.toFixed(3)}%`} tone={a.slippage1000 > 3 ? 'red' : 'default'} />
-        <MetricCard label="Slippage $5K" value={`${a.slippage5000.toFixed(3)}%`} tone={a.slippage5000 > 5 ? 'red' : 'amber'} />
-      </div>
-
-      {/* Composite Imbalance */}
-      <CompositeImbalanceGauge score={a.compositeImbalanceScore} />
-
-      {/* Pattern Detection */}
+      {/* Depth, in dollars that are actually there */}
       <div className="grid gap-2 grid-cols-2 sm:grid-cols-4">
         <MetricCard
-          label="Whale Activity"
-          value={`${a.whaleActivity}/100`}
-          tone={a.whaleActivity > 50 ? 'amber' : 'default'}
+          label="Real Bid Depth"
+          value={formatCurrency(a.realBidDepthUsd)}
+          sub={`${a.bidLevels} levels`}
+          tone="green"
         />
         <MetricCard
-          label="Book Churn"
-          value={`${a.bookChurnScore}/100`}
-          tone={a.bookChurnScore > 30 ? 'red' : 'default'}
+          label="Real Ask Depth"
+          value={formatCurrency(a.realAskDepthUsd)}
+          sub={`${a.askLevels} levels`}
+          tone="red"
         />
-        <MetricCard
-          label="Market Maker"
-          value={`${a.marketMakerScore}/100`}
-          tone={a.marketMakerScore > 50 ? 'green' : 'default'}
-        />
-        <MetricCard
-          label="Liquidity Score"
-          value={`${a.liquidityScore}/100`}
-          tone={a.liquidityScore > 60 ? 'green' : a.liquidityScore > 30 ? 'amber' : 'red'}
-        />
+        <MetricCard label="Total Bid Size" value={formatNumber(a.totalBidSize, 0)} sub="shares, all levels" />
+        <MetricCard label="Total Ask Size" value={formatNumber(a.totalAskSize, 0)} sub="shares, all levels" />
       </div>
 
-      {/* Volatility & Execution */}
+      <CostLadder a={a} />
+
+      {/* Volatility & liquidity */}
       <div className="grid gap-2 grid-cols-2 sm:grid-cols-4">
         <MetricCard label="Realized Vol" value={`${a.realizedVolatility.toFixed(2)}%`} />
         <MetricCard label="Liq Stress" value={`${a.liquidityStressProxy.toFixed(2)}%`} />
@@ -241,37 +244,29 @@ export function OrderBookPanel({ tokenId, marketTitle }: OrderBookPanelProps) {
       {/* Trade Stats */}
       <div className="grid gap-2 grid-cols-1 sm:grid-cols-3">
         <MetricCard label="Trades" value={formatNumber(a.tradeCount, 0)} />
-        <MetricCard label="Avg Trade Size" value={formatNumber(a.avgTradeSize, 1)} />
-        <MetricCard label="Orders/min" value={a.ordersPerMinute.toFixed(1)} />
-      </div>
-
-      {/* Execution Speed & Cancellations */}
-      <div className="grid gap-2 grid-cols-2 sm:grid-cols-4">
+        <MetricCard label="Avg Trade Size" value={formatNumber(a.avgTradeSize, 1)} sub="shares" />
         <MetricCard
-          label="Cancellations"
-          value={`${a.cancellationCount} (${formatNumber(a.cancellationVolume, 0)} shs)`}
-          tone={a.cancellationCount > 0 ? 'amber' : 'default'}
-        />
-        <MetricCard
-          label="Orders / sec"
-          value={a.newOrdersPerSecond.toFixed(2)}
+          label="Fills / last 60s"
+          value={String(a.tradesLastMinute)}
+          sub="trades printed, not orders placed"
           tone="sky"
         />
-        <MetricCard
-          label="Exec Interval"
-          value={a.executionSpeedSeconds > 0 ? `${a.executionSpeedSeconds.toFixed(2)}s` : '—'}
-        />
-        <MetricCard
-          label="Exec Speed"
-          value={a.executionSpeedTradesPerSecond > 0 ? `${a.executionSpeedTradesPerSecond.toFixed(2)}/s` : '—'}
-          tone={a.executionSpeedTradesPerSecond > 1 ? 'green' : 'default'}
-        />
       </div>
 
-      {/* Whale Orders */}
-      {a.whaleOrders.length > 0 && (
+      {/* Outlier-sized trades, or why there is no reading */}
+      {a.whaleGateReason ? (
+        <div className="rounded-2xl border border-white/10 bg-slate-950/60 p-3">
+          <div className="text-[10px] uppercase tracking-[0.22em] text-slate-400 mb-1.5">Outlier trades</div>
+          <div className="flex items-start gap-1.5 text-xs leading-relaxed text-amber-300/80">
+            <span className="shrink-0">⚠</span>
+            <span>{a.whaleGateReason}</span>
+          </div>
+        </div>
+      ) : a.whaleOrders.length > 0 ? (
         <div>
-          <div className="text-[10px] uppercase tracking-[0.22em] text-slate-400 mb-2">Whale Orders</div>
+          <div className="text-[10px] uppercase tracking-[0.22em] text-slate-400 mb-2">
+            Outlier trades — {a.whaleActivity}% of volume over {a.whaleSampleSize} trades
+          </div>
           <div className="space-y-1.5">
             {a.whaleOrders.slice(0, 5).map((whale, i) => (
               <div key={i} className="flex items-center justify-between gap-2 rounded-xl border border-amber-400/15 bg-amber-400/5 px-3 py-2 text-xs">
@@ -280,44 +275,16 @@ export function OrderBookPanel({ tokenId, marketTitle }: OrderBookPanelProps) {
                 </span>
                 <span className="text-white font-mono">{formatNumber(whale.size, 0)} shares</span>
                 <span className="text-slate-400">@ {whale.price.toFixed(3)}</span>
-                <span className="text-amber-300 font-semibold">{whale.zscore.toFixed(1)}σ</span>
+                <span className="text-amber-300 font-semibold font-mono">{whale.sizeVsMedian.toFixed(1)}× median</span>
               </div>
             ))}
           </div>
         </div>
+      ) : (
+        <div className="rounded-2xl border border-white/10 bg-slate-950/60 p-3 text-xs text-slate-500">
+          No outlier-sized trades across {a.whaleSampleSize} trades.
+        </div>
       )}
-
-      {/* Support/Resistance */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        {a.supportLevels.length > 0 && (
-          <div>
-            <div className="text-[10px] uppercase tracking-[0.22em] text-slate-400 mb-2">Support Levels</div>
-            <div className="space-y-1">
-              {a.supportLevels.map((level, i) => (
-                <div key={i} className="flex items-center justify-between gap-2 rounded-lg border border-emerald-400/10 bg-emerald-400/5 px-3 py-1.5 text-xs">
-                  <span className="text-emerald-300 font-mono">{level.price.toFixed(3)}</span>
-                  <span className="text-slate-300">{formatNumber(level.size, 0)} size</span>
-                  <span className="text-slate-400">{formatNumber(level.cumulative, 0)} cum.</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-        {a.resistanceLevels.length > 0 && (
-          <div>
-            <div className="text-[10px] uppercase tracking-[0.22em] text-slate-400 mb-2">Resistance Levels</div>
-            <div className="space-y-1">
-              {a.resistanceLevels.map((level, i) => (
-                <div key={i} className="flex items-center justify-between gap-2 rounded-lg border border-rose-400/10 bg-rose-400/5 px-3 py-1.5 text-xs">
-                  <span className="text-rose-300 font-mono">{level.price.toFixed(3)}</span>
-                  <span className="text-slate-300">{formatNumber(level.size, 0)} size</span>
-                  <span className="text-slate-400">{formatNumber(level.cumulative, 0)} cum.</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-      </div>
     </div>
   )
 }

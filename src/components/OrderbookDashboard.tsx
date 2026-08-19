@@ -126,33 +126,6 @@ function ImbalanceBar({ imbalance }: { imbalance: number }) {
   )
 }
 
-// ── Probability gauge ─────────────────────────────────────────────────────────
-function CompositeImbalanceGauge({ score }: { score: number }) {
-  const isUp = score > 50
-  const color = score >= 65 ? '#34d399' : score <= 35 ? '#f87171' : '#fbbf24'
-
-  return (
-    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
-      <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-2">Composite Imbalance Score</div>
-      <div className="flex items-center gap-3">
-        <div className="flex-1 h-4 rounded-full overflow-hidden bg-rose-500/20 relative">
-          <div
-            className="absolute inset-y-0 left-0 rounded-full transition-all duration-700"
-            style={{ width: `${score}%`, background: color, opacity: 0.7 }}
-          />
-        </div>
-        <span className="text-lg font-black font-mono" style={{ color }}>
-          {isUp ? '▲' : '▼'} {score}/100
-        </span>
-      </div>
-      <div className="flex justify-between mt-2 text-xs text-slate-400 font-semibold">
-        <span>Sell Pressure</span>
-        <span>Buy Pressure</span>
-      </div>
-    </div>
-  )
-}
-
 // ── Depth chart ───────────────────────────────────────────────────────────────
 function DepthChart({
   bids,
@@ -206,166 +179,63 @@ function DepthChart({
   )
 }
 
-// ── Score bar ─────────────────────────────────────────────────────────────────
-function ScoreBar({ label, score, max = 100, color }: { label: string; score: number; max?: number; color: string }) {
-  const pct = (score / max) * 100
-  return (
-    <div>
-      <div className="flex justify-between text-xs mb-1.5">
-        <span className="text-slate-300 font-medium">{label}</span>
-        <span className="font-mono font-bold text-white">{score.toFixed(0)}</span>
-      </div>
-      <div className="h-2.5 rounded-full bg-white/6 overflow-hidden">
-        <div
-          className="h-full rounded-full transition-all duration-700"
-          style={{ width: `${pct}%`, background: color }}
-        />
-      </div>
-    </div>
-  )
-}
+// ── Cost ladder ───────────────────────────────────────────────────────────────
+/**
+ * What it costs to get in and back out at each size.
+ *
+ * Replaces the slippage table, which showed the same percentage at every rung on a
+ * thin book — 75.563% at $100 and at $5,000 alike — because the old walk consumed
+ * the whole book for every size and reported the whole-book VWAP as the cost. A size
+ * real depth cannot fill now says so, with the fillable fraction attached, instead
+ * of quoting a number for a trade that would not happen.
+ */
+function CostLadder({ a }: { a: OrderBookAnalytics }) {
+  const cents = (v: number | null) => (v == null ? '—' : `${fmt(v, 2)}¢`)
+  const tone = (v: number | null) =>
+    v == null ? 'text-slate-600' : v > 4 ? 'text-rose-400' : v > 1.5 ? 'text-amber-300' : 'text-emerald-300'
 
-// ── Slippage table ────────────────────────────────────────────────────────────
-function SlippageTable({ a }: { a: OrderBookAnalytics }) {
-  const rows = [
-    { size: '$100', buy: a.slippage100, buyFill: a.slippage100FillRatio, sell: a.sellSlippage100, sellFill: a.sellSlippage100FillRatio },
-    { size: '$500', buy: a.slippage500, buyFill: a.slippage500FillRatio, sell: a.sellSlippage500, sellFill: a.sellSlippage500FillRatio },
-    { size: '$1K', buy: a.slippage1000, buyFill: a.slippage1000FillRatio, sell: a.sellSlippage1000, sellFill: a.sellSlippage1000FillRatio },
-    { size: '$5K', buy: a.slippage5000, buyFill: a.slippage5000FillRatio, sell: a.sellSlippage5000, sellFill: a.sellSlippage5000FillRatio },
-  ]
   return (
     <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
-      <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-3">Expected Slippage</div>
-      <div className="grid grid-cols-3 gap-x-3 text-xs text-slate-400 mb-2 font-bold uppercase tracking-wider">
-        <span>Size</span><span className="text-right text-emerald-400">▲ Buy</span><span className="text-right text-rose-400">▼ Sell</span>
+      <div className="flex items-baseline gap-2 mb-1">
+        <div className="text-xs uppercase tracking-widest text-slate-400 font-bold">Cost to Trade</div>
+        <div className="text-[10px] text-slate-500">cents vs fair value</div>
       </div>
-      {rows.map((r, i) => {
-        const buyBad = r.buy > 2 || (r.buyFill != null && r.buyFill < 0.99)
-        const sellBad = r.sell > 2 || (r.sellFill != null && r.sellFill < 0.99)
-
-        const fmtVal = (val: number, fill?: number) => {
-          if (fill != null && fill < 0.999) {
-            const fillPct = (fill * 100).toFixed(0)
-            return `${fmt(val, 1)}% (${fillPct}% fillable)`
-          }
-          return `${fmt(val, 3)}%`
-        }
-
-        return (
-          <div key={i} className="grid grid-cols-3 gap-x-3 text-sm font-mono py-1.5 border-t border-white/5 items-center">
-            <span className="text-slate-200 font-semibold">{r.size}</span>
-            <span className={`text-right font-bold ${buyBad ? 'text-rose-400' : 'text-emerald-300'}`}>{fmtVal(r.buy, r.buyFill)}</span>
-            <span className={`text-right font-bold ${sellBad ? 'text-rose-400' : 'text-emerald-300'}`}>{fmtVal(r.sell, r.sellFill)}</span>
+      <div className="text-[10px] text-slate-500 mb-3">
+        {a.maxTradeableUsd > 0
+          ? `Largest size this book round-trips in full: $${a.maxTradeableUsd.toLocaleString()}`
+          : 'This book cannot round-trip even the smallest size on the ladder'}
+      </div>
+      <div className="grid grid-cols-[3.5rem_1fr_1fr_1fr] gap-x-2 text-[10px] text-slate-400 mb-2 font-bold uppercase tracking-wider">
+        <span>Size</span>
+        <span className="text-right text-emerald-400">▲ Buy</span>
+        <span className="text-right text-rose-400">▼ Sell</span>
+        <span className="text-right text-sky-400">Round trip</span>
+      </div>
+      {a.costLadder.map((r) => (
+        <div key={r.sizeUsd} className="border-t border-white/5 py-1.5">
+          <div className="grid grid-cols-[3.5rem_1fr_1fr_1fr] gap-x-2 text-sm font-mono items-center">
+            <span className="text-slate-200 font-semibold">
+              {r.sizeUsd >= 1000 ? `$${r.sizeUsd / 1000}K` : `$${r.sizeUsd}`}
+            </span>
+            <span className={`text-right font-bold ${tone(r.buyCostCents)}`}>{cents(r.buyCostCents)}</span>
+            <span className={`text-right font-bold ${tone(r.sellCostCents)}`}>{cents(r.sellCostCents)}</span>
+            <span className={`text-right font-bold ${tone(r.roundTripCents)}`}>{cents(r.roundTripCents)}</span>
           </div>
-        )
-      })}
-    </div>
-  )
-}
-
-// ── Whale orders ──────────────────────────────────────────────────────────────
-function WhaleOrders({ a, outcomeName }: { a: OrderBookAnalytics; outcomeName?: string }) {
-  if (!a.whaleOrders.length) {
-    return (
-      <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
-        <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-2">🐋 Whale Orders</div>
-        <div className="text-sm text-slate-500 italic">No significant whale orders detected</div>
-      </div>
-    )
-  }
-  return (
-    <div className="rounded-xl border border-amber-400/15 bg-amber-400/4 p-4">
-      <div className="flex items-center gap-2 mb-3">
-        <span className="text-lg">🐋</span>
-        <span className="text-sm font-bold uppercase tracking-widest text-amber-300">Whale Orders</span>
-        <span className="text-xs px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 font-bold font-mono border border-amber-400/30">
-          {a.whaleOrders.length}
-        </span>
-        {outcomeName && (
-          <span className="ml-auto text-xs px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/25 font-semibold">
-            📍 {outcomeName}
-          </span>
-        )}
-      </div>
-      <div className="space-y-2">
-        {a.whaleOrders.slice(0, 6).map((w, i) => {
-          const isBuy = w.side === 'BUY'
-          const dollarVal = w.size * w.price
-          return (
-            <div
-              key={i}
-              className={`flex items-center gap-3 rounded-lg px-3 py-2.5 border font-mono ${
-                isBuy
-                  ? 'bg-emerald-500/10 border-emerald-500/25'
-                  : 'bg-rose-500/10 border-rose-500/25'
-              }`}
-            >
-              {/* Side badge + outcome label */}
-              <div className="shrink-0 flex flex-col items-start gap-1">
-                <span
-                  className={`inline-flex items-center gap-1 text-sm font-black px-2.5 py-0.5 rounded-md ${
-                    isBuy
-                      ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/40'
-                      : 'bg-rose-500/25 text-rose-300 border border-rose-400/40'
-                  }`}
-                >
-                  {isBuy ? '▲' : '▼'} {w.side}
-                </span>
-                {outcomeName && (
-                  <span className={`text-[10px] font-semibold tracking-wide ${
-                    isBuy ? 'text-emerald-400/70' : 'text-rose-400/70'
-                  }`}>
-                    on {outcomeName}
+          {!r.tradeable && (
+            <div className="mt-1 flex items-start gap-1.5 text-[10px] leading-snug text-amber-300/80">
+              <span className="shrink-0">⚠</span>
+              <span>
+                {r.reason ?? 'not fillable'}
+                {(r.buyFillRatio < 0.999 || r.sellFillRatio < 0.999) && (
+                  <span className="text-slate-500">
+                    {' '}· asks fill {fmtPct(r.buyFillRatio * 100, 0)}, bids fill {fmtPct(r.sellFillRatio * 100, 0)}
                   </span>
                 )}
-              </div>
-              {/* Size */}
-              <div className="flex-1 min-w-0">
-                <div className={`text-sm font-bold ${isBuy ? 'text-emerald-200' : 'text-rose-200'}`}>
-                  {fmtNum(w.size, 0)} <span className="text-xs font-normal opacity-70">shares</span>
-                </div>
-                <div className="text-xs text-slate-400 mt-0.5">
-                  @ {fmt(w.price, 4)} · <span className="text-white font-semibold">{fmtUsd(dollarVal)}</span>
-                </div>
-              </div>
-              {/* Z-score */}
-              <div className="text-right shrink-0">
-                <div className="text-sm font-bold text-amber-300">{fmt(w.zscore, 1)}σ</div>
-                <div className="text-[10px] text-slate-500">z-score</div>
-              </div>
+              </span>
             </div>
-          )
-        })}
-      </div>
-    </div>
-  )
-}
-
-// ── Support / Resistance ──────────────────────────────────────────────────────
-function SupportResistance({ a }: { a: OrderBookAnalytics }) {
-  return (
-    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
-      <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-3">Support &amp; Resistance</div>
-      <div className="grid grid-cols-2 gap-3">
-        <div>
-          <div className="text-xs text-emerald-400 font-bold mb-2 uppercase tracking-wider">▲ Support</div>
-          {a.supportLevels.length ? a.supportLevels.map((l, i) => (
-            <div key={i} className="flex justify-between text-xs font-mono py-1 border-b border-emerald-400/8">
-              <span className="text-emerald-300 font-semibold">{fmt(l.price, 3)}</span>
-              <span className="text-slate-300">{fmtNum(l.size, 0)}</span>
-            </div>
-          )) : <div className="text-xs text-slate-600 italic">N/A</div>}
+          )}
         </div>
-        <div>
-          <div className="text-xs text-rose-400 font-bold mb-2 uppercase tracking-wider">▼ Resistance</div>
-          {a.resistanceLevels.length ? a.resistanceLevels.map((l, i) => (
-            <div key={i} className="flex justify-between text-xs font-mono py-1 border-b border-rose-400/8">
-              <span className="text-rose-300 font-semibold">{fmt(l.price, 3)}</span>
-              <span className="text-slate-300">{fmtNum(l.size, 0)}</span>
-            </div>
-          )) : <div className="text-xs text-slate-600 italic">N/A</div>}
-        </div>
-      </div>
+      ))}
     </div>
   )
 }
@@ -386,15 +256,15 @@ function AnalyticsPanel({
 }) {
   // Aggregate whale orders across ALL outcomes so the user sees the complete picture
   const combinedWhaleOrders = React.useMemo(() => {
-    const all: { side: string; size: number; price: number; zscore: number; outcomeName: string }[] = []
+    const all: { side: string; size: number; price: number; modifiedZ: number; sizeVsMedian: number; outcomeName: string }[] = []
     for (const token of allTokens) {
       if (!token.analytics) continue
       for (const w of token.analytics.whaleOrders) {
         all.push({ ...w, outcomeName: token.outcomeName })
       }
     }
-    // Sort by z-score descending so biggest whales come first
-    return all.sort((a, b) => b.zscore - a.zscore)
+    // Biggest multiple of the median first
+    return all.sort((a, b) => b.modifiedZ - a.modifiedZ)
   }, [allTokens])
   return (
     <div className="space-y-4">
@@ -406,11 +276,8 @@ function AnalyticsPanel({
         <MetricCard label="Midpoint" value={fmt(a.midpoint, 4)} tone="sky" icon="◎" />
       </div>
 
-      {/* Imbalance + Composite Score */}
-      <div className="grid sm:grid-cols-2 gap-3">
-        <ImbalanceBar imbalance={a.bidAskImbalance} />
-        <CompositeImbalanceGauge score={a.compositeImbalanceScore} />
-      </div>
+      {/* Imbalance */}
+      <ImbalanceBar imbalance={a.bidAskImbalance} />
 
       {/* Depth chart */}
       {bids.length > 0 && asks.length > 0 && <DepthChart bids={bids} asks={asks} />}
@@ -426,100 +293,70 @@ function AnalyticsPanel({
         />
         <MetricCard label="Buy Volume" value={fmtUsd(a.buyVolume)} tone="green" icon="📈" />
         <MetricCard label="Sell Volume" value={fmtUsd(a.sellVolume)} tone="red" icon="📉" />
-        <MetricCard label="Trades" value={fmtNum(a.tradeCount, 0)} sub={`avg ${fmtNum(a.avgTradeSize, 1)} shares`} />
-      </div>
-
-      {/* Execution speed */}
-      <SectionTitle icon="⚡">Execution Speed</SectionTitle>
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         <MetricCard
-          label="Orders/sec"
-          value={fmt(a.newOrdersPerSecond, 3)}
-          tone="sky"
-          icon="⚡"
-        />
-        <MetricCard
-          label="Orders/min"
-          value={fmt(a.ordersPerMinute, 1)}
-          tone="sky"
-        />
-        <MetricCard
-          label="Exec Interval"
-          value={a.executionSpeedSeconds > 0 ? `${fmt(a.executionSpeedSeconds, 2)}s` : '—'}
-        />
-        <MetricCard
-          label="Exec Speed"
-          value={a.executionSpeedTradesPerSecond > 0 ? `${fmt(a.executionSpeedTradesPerSecond, 3)}/s` : '—'}
-          tone={a.executionSpeedTradesPerSecond > 0.5 ? 'green' : 'neutral'}
+          label="Trades"
+          value={fmtNum(a.tradeCount, 0)}
+          sub={`${a.tradesLastMinute} in last 60s · avg ${fmtNum(a.avgTradeSize, 1)} shares`}
         />
       </div>
 
-      {/* Cancellations */}
-      <SectionTitle icon="❌">Cancellations</SectionTitle>
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-        <MetricCard
-          label="Cancellations"
-          value={String(a.cancellationCount)}
-          tone={a.cancellationCount >= 5 ? 'red' : a.cancellationCount >= 2 ? 'amber' : 'neutral'}
-          icon="❌"
-        />
-        <MetricCard
-          label="Cancel Volume"
-          value={fmtNum(a.cancellationVolume, 0)}
-          sub="shares cancelled"
-          tone={a.cancellationCount > 0 ? 'amber' : 'neutral'}
-        />
-        <MetricCard
-          label="Suspicion"
-          value={a.cancellationCount >= 10 ? 'HIGH' : a.cancellationCount >= 3 ? 'MEDIUM' : 'LOW'}
-          tone={a.cancellationCount >= 10 ? 'red' : a.cancellationCount >= 3 ? 'amber' : 'green'}
-        />
-      </div>
-
-      {/* Slippage */}
-      <SectionTitle icon="💸">Expected Slippage</SectionTitle>
-      <SlippageTable a={a} />
+      {/* Cost to trade */}
+      <SectionTitle icon="💸">Cost to Trade</SectionTitle>
+      <CostLadder a={a} />
 
       {/* Book depth */}
       <SectionTitle icon="🔍">Book Depth</SectionTitle>
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         <MetricCard
-          label="Composite Imbalance"
-          value={`${a.compositeImbalanceScore}/100`}
-          sub="heuristic score"
-          tone={a.compositeImbalanceScore > 50 ? 'green' : 'red'}
-          icon="⚖️"
-        />
-        <MetricCard
-          label="Total Bid Depth"
-          value={fmtNum(a.totalBidSize, 0)}
-          sub="shares"
+          label="Real Bid Depth"
+          value={fmtUsd(a.realBidDepthUsd)}
+          sub={`${a.bidLevels} levels`}
           tone="green"
+          icon="▲"
         />
         <MetricCard
-          label="Total Ask Depth"
-          value={fmtNum(a.totalAskSize, 0)}
-          sub="shares"
+          label="Real Ask Depth"
+          value={fmtUsd(a.realAskDepthUsd)}
+          sub={`${a.askLevels} levels`}
           tone="red"
+          icon="▼"
         />
+        <MetricCard label="Total Bid Size" value={fmtNum(a.totalBidSize, 0)} sub="shares, all levels" tone="green" />
+        <MetricCard label="Total Ask Size" value={fmtNum(a.totalAskSize, 0)} sub="shares, all levels" tone="red" />
+      </div>
+      <div className="text-[10px] leading-snug text-slate-600 -mt-1">
+        Real depth counts only top-10 levels above the phantom floor — the same filter the signal
+        gate uses, so this panel and the gate cannot disagree about how deep the book is.
       </div>
 
       {/* Whale activity — combined view across ALL outcomes */}
       <SectionTitle icon="🐋">Whale Activity</SectionTitle>
       <div className="grid sm:grid-cols-2 gap-3">
-        {/* Score bars for the currently selected token */}
-        <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-3 space-y-3">
-          <div className="text-xs text-slate-400 font-bold uppercase tracking-widest mb-1">
-            Scores — <span className="text-sky-300">{outcomeName}</span>
+        {/* Sample-size gate for the selected token */}
+        <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4 space-y-2.5">
+          <div className="text-xs text-slate-400 font-bold uppercase tracking-widest">
+            Tape — <span className="text-sky-300">{outcomeName}</span>
           </div>
-          <ScoreBar
-            label="Whale Score"
-            score={a.whaleActivity}
-            color={a.whaleActivity > 70 ? '#fb923c' : a.whaleActivity > 40 ? '#fbbf24' : '#34d399'}
-          />
-          <ScoreBar label="Book Churn" score={a.bookChurnScore} color={a.bookChurnScore > 50 ? '#f87171' : '#94a3b8'} />
-          <ScoreBar label="Market Maker" score={a.marketMakerScore} color="#818cf8" />
-          <ScoreBar label="Liquidity Score" score={a.liquidityScore} color={a.liquidityScore > 60 ? '#34d399' : a.liquidityScore > 30 ? '#fbbf24' : '#f87171'} />
+          {a.whaleGateReason ? (
+            <div className="flex items-start gap-1.5 text-xs leading-relaxed text-amber-300/80">
+              <span className="shrink-0">⚠</span>
+              <span>{a.whaleGateReason}</span>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-baseline gap-2">
+                <span className="text-2xl font-black font-mono text-amber-300">{a.whaleActivity}%</span>
+                <span className="text-xs text-slate-400 leading-tight">of tape volume done by outlier-sized trades</span>
+              </div>
+              <div className="text-xs text-slate-500 font-mono">
+                {a.whaleOrders.length} outlier{a.whaleOrders.length === 1 ? '' : 's'} over {a.whaleSampleSize} trades
+              </div>
+              <div className="text-[10px] leading-snug text-slate-600">
+                Ranked by modified z — (size − median) / (1.4826 × MAD) — so the largest trade is not
+                part of the baseline it gets measured against, and the score is a plain volume share.
+              </div>
+            </>
+          )}
         </div>
 
         {/* Combined whale orders across ALL outcomes */}
@@ -585,10 +422,10 @@ function AnalyticsPanel({
                       </div>
                     </div>
 
-                    {/* RIGHT: Z-score */}
+                    {/* RIGHT: size vs the typical trade on this tape */}
                     <div className="text-right shrink-0">
-                      <div className="text-sm font-bold text-amber-300 font-mono">{fmt(w.zscore, 1)}σ</div>
-                      <div className="text-[10px] text-slate-500">z-score</div>
+                      <div className="text-sm font-bold text-amber-300 font-mono">{fmt(w.sizeVsMedian, 1)}×</div>
+                      <div className="text-[10px] text-slate-500">median · z {fmt(w.modifiedZ, 1)}</div>
                     </div>
                   </div>
                 )
@@ -598,22 +435,26 @@ function AnalyticsPanel({
         </div>
       </div>
 
-      {/* Patterns */}
-      <SectionTitle icon="🎯">Patterns</SectionTitle>
+      {/* Liquidity */}
+      <SectionTitle icon="💧">Liquidity</SectionTitle>
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
         <MetricCard
-          label="Book Churn"
-          value={a.bookChurnScore >= 70 ? 'HIGH' : a.bookChurnScore >= 40 ? 'MEDIUM' : 'LOW'}
-          sub={`score: ${a.bookChurnScore.toFixed(0)}/100`}
-          tone={a.bookChurnScore >= 70 ? 'red' : a.bookChurnScore >= 40 ? 'amber' : 'green'}
-          icon="⚡"
+          label="Round Trip $100"
+          value={a.roundTripCents100 == null ? 'UNTRADEABLE' : `${fmt(a.roundTripCents100, 2)}¢`}
+          sub={a.roundTripCents100 == null ? '$100 cannot round-trip' : 'in + out, vs fair value'}
+          tone={
+            a.roundTripCents100 == null ? 'red'
+              : a.roundTripCents100 <= 1.5 ? 'green'
+              : a.roundTripCents100 <= 4 ? 'amber' : 'red'
+          }
+          icon="🔁"
         />
         <MetricCard
-          label="Market Maker"
-          value={a.marketMakerScore >= 70 ? 'STRONG' : a.marketMakerScore >= 40 ? 'MODERATE' : 'WEAK'}
-          sub={`score: ${a.marketMakerScore.toFixed(0)}/100`}
-          tone={a.marketMakerScore >= 70 ? 'green' : a.marketMakerScore >= 40 ? 'sky' : 'neutral'}
-          icon="🏦"
+          label="Max Tradeable"
+          value={a.maxTradeableUsd > 0 ? fmtUsd(a.maxTradeableUsd) : 'NONE'}
+          sub="largest rung that fills"
+          tone={a.maxTradeableUsd >= 1000 ? 'green' : a.maxTradeableUsd > 0 ? 'amber' : 'red'}
+          icon="📐"
         />
         <MetricCard
           label="Liquidity Trend"
@@ -623,10 +464,6 @@ function AnalyticsPanel({
           icon="💧"
         />
       </div>
-
-      {/* Support/Resistance */}
-      <SectionTitle icon="🏔">Support &amp; Resistance</SectionTitle>
-      <SupportResistance a={a} />
 
       {/* Volatility */}
       <SectionTitle icon="📈">Volatility Forecast</SectionTitle>
@@ -1726,36 +1563,35 @@ export function OrderbookDashboard() {
                 </div>
               </div>
 
-              {/* Summary metrics row */}
+              {/* Event-wide averages. Every label here says "Event Avg" because these
+                  are means across all tokens in the event — the same statistic the
+                  per-token cards show at a different scope. Two identically-labelled
+                  cards disagreeing was never two formulas fighting; it was one
+                  formula at two scopes with the scope left off the label. */}
               {data.summary.hasLiveData && (
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 mt-3 pt-3 border-t border-white/6">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3 pt-3 border-t border-white/6">
                   <MetricCard
-                    label="Overall Imbalance"
-                    value={data.summary.overallBidAskImbalance != null ? `${(data.summary.overallBidAskImbalance * 100).toFixed(1)}%` : '—'}
-                    tone={data.summary.overallBidAskImbalance != null && data.summary.overallBidAskImbalance > 0 ? 'green' : 'red'}
+                    label="Event Avg Imbalance"
+                    value={data.summary.eventAvgBidAskImbalance != null ? `${(data.summary.eventAvgBidAskImbalance * 100).toFixed(1)}%` : '—'}
+                    tone={data.summary.eventAvgBidAskImbalance != null && data.summary.eventAvgBidAskImbalance > 0 ? 'green' : 'red'}
                   />
                   <MetricCard
-                    label="Composite Imbalance"
-                    value={data.summary.overallCompositeImbalance != null ? `${data.summary.overallCompositeImbalance.toFixed(0)}/100` : '—'}
-                    tone={data.summary.overallCompositeImbalance != null && data.summary.overallCompositeImbalance > 50 ? 'green' : 'red'}
-                  />
-                  <MetricCard
-                    label="Whale Activity"
-                    value={data.summary.overallWhaleActivity != null ? `${data.summary.overallWhaleActivity.toFixed(0)}/100` : '—'}
-                    tone={data.summary.overallWhaleActivity != null && data.summary.overallWhaleActivity > 50 ? 'amber' : 'neutral'}
+                    label="Event Avg Whale Activity"
+                    value={data.summary.eventAvgWhaleActivity != null ? `${data.summary.eventAvgWhaleActivity.toFixed(0)}/100` : '—'}
+                    tone={data.summary.eventAvgWhaleActivity != null && data.summary.eventAvgWhaleActivity > 50 ? 'amber' : 'neutral'}
                     icon="🐋"
                   />
                   <MetricCard
-                    label="Liquidity Score"
-                    value={data.summary.overallLiquidityScore != null ? `${data.summary.overallLiquidityScore.toFixed(0)}/100` : '—'}
-                    tone={data.summary.overallLiquidityScore != null && data.summary.overallLiquidityScore > 60 ? 'green' : 'amber'}
-                    icon="💧"
+                    label="Event Avg Volatility"
+                    value={data.summary.eventAvgVolatilityForecast != null ? `${data.summary.eventAvgVolatilityForecast.toFixed(2)}%` : '—'}
+                    tone={data.summary.eventAvgVolatilityForecast != null && data.summary.eventAvgVolatilityForecast > 8 ? 'red' : 'neutral'}
+                    icon="🌡"
                   />
                   <MetricCard
-                    label="Volatility"
-                    value={data.summary.overallVolatilityForecast != null ? `${data.summary.overallVolatilityForecast.toFixed(2)}%` : '—'}
-                    tone={data.summary.overallVolatilityForecast != null && data.summary.overallVolatilityForecast > 8 ? 'red' : 'neutral'}
-                    icon="🌡"
+                    label="Tokens Clearing Gates"
+                    value={`${data.summary.tokensClearingGates}/${data.summary.totalTokensAnalyzed}`}
+                    tone={data.summary.tokensClearingGates > 0 ? 'green' : 'neutral'}
+                    icon="🚦"
                   />
                 </div>
               )}

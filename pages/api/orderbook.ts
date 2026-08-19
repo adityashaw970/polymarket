@@ -3,8 +3,21 @@ import type { NextApiRequest, NextApiResponse } from 'next'
 import { cache, CacheKeys, CACHE_TTL } from '../../cache'
 import { polymarketAPI } from '../../polymarket-api'
 import { computeOrderBookAnalytics, createOrderBookSnapshot } from '@/orderbook-analytics'
-import { APIResponse, OrderBookAnalytics } from '../../types'
+import { APIResponse, OrderBookAnalytics, PriceLevel } from '../../types'
 import { createErrorResponse, createSuccessResponse } from '../../utils'
+
+/**
+ * Analytics plus the levels they were computed from.
+ *
+ * The book is returned because the depth ladder needs real levels, nearest-first.
+ * It used to be drawn from `supportLevels`/`resistanceLevels`, which were the
+ * LARGEST levels sorted by size — so a ladder that looked like a price-ordered
+ * book was actually a size ranking with the prices out of order.
+ */
+export interface OrderbookRouteResult extends OrderBookAnalytics {
+  resolvedVia?: string
+  book: { bids: PriceLevel[]; asks: PriceLevel[] }
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -220,7 +233,7 @@ async function resolveTokenId(
  */
 export default async function handler(
   req: NextApiRequest,
-  res: NextApiResponse<APIResponse<OrderBookAnalytics & { resolvedVia?: string }>>
+  res: NextApiResponse<APIResponse<OrderbookRouteResult>>
 ) {
   if (req.method !== 'GET') {
     return res.status(405).json(createErrorResponse('Method not allowed'))
@@ -240,7 +253,7 @@ export default async function handler(
     const { tokenId, resolvedVia } = resolved
 
     const cacheKey = CacheKeys.orderbookAnalytics(tokenId)
-    const cachedResult = cache.get<OrderBookAnalytics>(cacheKey)
+    const cachedResult = cache.get<Omit<OrderbookRouteResult, 'resolvedVia'>>(cacheKey)
     if (cachedResult) {
       return res.status(200).json(
         createSuccessResponse({ ...cachedResult, resolvedVia })
@@ -287,11 +300,17 @@ export default async function handler(
     const currentSnapshot = createOrderBookSnapshot(book)
     cache.set(snapshotKey, currentSnapshot, 600_000) // 10 min
 
-    // Cache analytics
-    cache.set(cacheKey, analytics, CACHE_TTL.PRICE_DATA)
+    // Levels are already nearest-first from the CLOB. 15 a side is more than any
+    // ladder renders and keeps the payload small.
+    const payload: Omit<OrderbookRouteResult, 'resolvedVia'> = {
+      ...analytics,
+      book: { bids: book.bids.slice(0, 15), asks: book.asks.slice(0, 15) },
+    }
+
+    cache.set(cacheKey, payload, CACHE_TTL.PRICE_DATA)
 
     return res.status(200).json(
-      createSuccessResponse({ ...analytics, resolvedVia })
+      createSuccessResponse({ ...payload, resolvedVia })
     )
   } catch (error) {
     console.error('Orderbook analytics error:', error)

@@ -9,7 +9,7 @@ import {
   OrderBook,
   OrderBookAnalytics,
   PriceLevel,
-  PriceSizeLevel,
+  TradeCostRung,
   WhaleOrder,
   CLOBPrice,
 } from '../../../../types'
@@ -48,8 +48,8 @@ export interface OrderBookAnalyticsGrouped {
     askDepth5: number
     bidDepth10: number              // top-10 bid levels total size
     askDepth10: number
-    supportLevels: PriceSizeLevel[] // clustered bid price zones
-    resistanceLevels: PriceSizeLevel[] // clustered ask price zones
+    realBidDepthUsd: number         // top-10 excluding phantom levels
+    realAskDepthUsd: number
   }
 
   /** Order flow (from recent trades) */
@@ -59,55 +59,32 @@ export interface OrderBookAnalyticsGrouped {
     sellVolume: number
     tradeCount: number
     avgTradeSize: number
-    ordersPerMinute: number
-    newOrdersPerSecond: number      // L3 equivalent
-    executionSpeedSeconds: number   // avg seconds between trades
-    executionSpeedTradesPerSecond: number
+    tradesLastMinute: number        // fills printed in the last 60s
     flowBias: 'BUY_DOMINANT' | 'SELL_DOMINANT' | 'BALANCED'
   }
 
-  /** Expected slippage at various sizes */
-  slippage: {
-    buy: {
-      usd100: number
-      usd500: number
-      usd1000: number
-      usd5000: number
-    }
-    sell: {
-      usd100: number
-      usd500: number
-      usd1000: number
-      usd5000: number
-    }
+  /**
+   * Cost to enter and exit at each size, in cents vs fair value.
+   *
+   * Replaces the buy/sell slippage percentages. A size the book cannot fill now
+   * reports null and a reason rather than the whole-book VWAP, which was constant
+   * across every rung and so described a $99 trade at the $5,000 label.
+   */
+  tradeCost: {
+    ladder: TradeCostRung[]
+    maxTradeableUsd: number
+    roundTripCents100: number | null
     note: string
   }
 
   /** Whale / large-order detection */
   whaleActivity: {
-    score: number                   // 0-100
+    score: number                   // % of tape volume done by outlier-sized trades
     scoreLabel: 'NONE' | 'LOW' | 'MODERATE' | 'HIGH' | 'EXTREME'
-    orders: WhaleOrder[]            // orders >2σ above mean size
+    orders: WhaleOrder[]            // modified-z outliers (median/MAD baseline)
+    sampleSize: number
+    gateReason?: string
     description: string
-  }
-
-  /** Book churn & market-maker pattern detection */
-  patterns: {
-    bookChurnScore: number           // 0-100
-    bookChurnRisk: 'LOW' | 'MEDIUM' | 'HIGH'
-    marketMakerScore: number        // 0-100
-    marketMakerPresence: 'WEAK' | 'MODERATE' | 'STRONG'
-    cancellationCount: number
-    cancellationVolume: number
-    cancellationSuspicion: 'LOW' | 'MEDIUM' | 'HIGH'
-  }
-
-  /** Heuristic composite imbalance score */
-  prediction: {
-    compositeImbalanceScore: number
-    bias: 'STRONGLY_BULLISH' | 'BULLISH' | 'NEUTRAL' | 'BEARISH' | 'STRONGLY_BEARISH'
-    confidence: 'LOW' | 'MEDIUM' | 'HIGH'
-    explanation: string
   }
 
   /** Volatility */
@@ -118,10 +95,11 @@ export interface OrderBookAnalyticsGrouped {
     regime: 'LOW_VOLATILITY' | 'MODERATE_VOLATILITY' | 'HIGH_VOLATILITY'
   }
 
-  /** Liquidity score */
+  /** Liquidity, measured rather than scored */
   liquidity: {
-    score: number                   // 0-100
-    assessment: 'THIN' | 'MODERATE' | 'GOOD' | 'EXCELLENT'
+    /** Cents to round-trip $100. Null when $100 cannot be round-tripped. */
+    roundTripCents100: number | null
+    assessment: 'UNTRADEABLE' | 'THIN' | 'MODERATE' | 'GOOD' | 'EXCELLENT'
     change: number                  // % change vs previous snapshot
     trend: 'IMPROVING' | 'STABLE' | 'DETERIORATING'
   }
@@ -163,9 +141,14 @@ interface EventOrderbookResponse {
   summary: {
     totalMarkets: number
     totalTokensAnalyzed: number
-    overallBias: string
+    /** Tokens where $100 can actually be round-tripped. */
+    tokensWithRoundTrip: number
+    /**
+     * Mean round-trip cost in cents ACROSS TOKENS THAT HAVE ONE — null when none
+     * do. Untradeable books are excluded rather than counted as zero cost.
+     */
+    avgRoundTripCents100: number | null
     highestWhaleActivity: number
-    avgLiquidityScore: number
     avgSpread: number
     tip: string
   }
@@ -200,38 +183,28 @@ function labelWhaleScore(score: number): 'NONE' | 'LOW' | 'MODERATE' | 'HIGH' | 
   return 'EXTREME'
 }
 
-function labelBias(up: number): 'STRONGLY_BULLISH' | 'BULLISH' | 'NEUTRAL' | 'BEARISH' | 'STRONGLY_BEARISH' {
-  if (up >= 0.75) return 'STRONGLY_BULLISH'
-  if (up >= 0.6) return 'BULLISH'
-  if (up <= 0.25) return 'STRONGLY_BEARISH'
-  if (up <= 0.4) return 'BEARISH'
-  return 'NEUTRAL'
-}
-
-function labelConfidence(up: number): 'LOW' | 'MEDIUM' | 'HIGH' {
-  const delta = Math.abs(up - 0.5)
-  if (delta > 0.2) return 'HIGH'
-  if (delta > 0.1) return 'MEDIUM'
-  return 'LOW'
-}
-
-function buildExplanation(up: number, imbalance: number, netFlow: number): string {
-  const parts: string[] = []
-  if (imbalance > 0.1) parts.push(`bid-side pressure (imbalance ${(imbalance * 100).toFixed(1)}%)`)
-  else if (imbalance < -0.1) parts.push(`ask-side pressure (imbalance ${(imbalance * 100).toFixed(1)}%)`)
-  if (netFlow > 0) parts.push(`positive net order flow (+${netFlow.toFixed(0)} USD)`)
-  else if (netFlow < 0) parts.push(`negative net order flow (${netFlow.toFixed(0)} USD)`)
-  if (parts.length === 0) return 'Balanced order book with no clear directional signal'
-  const dir = up > 0.5 ? 'upward' : 'downward'
-  return `${dir.charAt(0).toUpperCase() + dir.slice(1)} bias driven by ${parts.join(' and ')}`
+/**
+ * Liquidity, from the measured round-trip cost rather than a made-up 0-100.
+ *
+ * The old `liquidityScore` added a depth term, a spread term, a level-count term
+ * and a balance term with hand-picked weights, then reported the total as though
+ * 55/100 meant something. Cents-to-round-trip is the quantity a trade actually has
+ * to overcome, and it is either measurable or it is not.
+ */
+function labelLiquidity(roundTripCents: number | null): 'UNTRADEABLE' | 'THIN' | 'MODERATE' | 'GOOD' | 'EXCELLENT' {
+  if (roundTripCents == null) return 'UNTRADEABLE'
+  if (roundTripCents <= 0.5) return 'EXCELLENT'
+  if (roundTripCents <= 1.5) return 'GOOD'
+  if (roundTripCents <= 4) return 'MODERATE'
+  return 'THIN'
 }
 
 function groupAnalytics(a: OrderBookAnalytics, book: OrderBook): OrderBookAnalyticsGrouped {
-  const upProb = a.compositeImbalanceScore / 100
-
   const liqChange = a.liquidityChange
   const liqTrend: 'IMPROVING' | 'STABLE' | 'DETERIORATING' =
     liqChange > 5 ? 'IMPROVING' : liqChange < -5 ? 'DETERIORATING' : 'STABLE'
+
+  const topWhale = a.whaleOrders[0]
 
   return {
     book: {
@@ -260,8 +233,8 @@ function groupAnalytics(a: OrderBookAnalytics, book: OrderBook): OrderBookAnalyt
       askDepth5: a.askDepth5,
       bidDepth10: a.bidDepth10,
       askDepth10: a.askDepth10,
-      supportLevels: a.supportLevels,
-      resistanceLevels: a.resistanceLevels,
+      realBidDepthUsd: a.realBidDepthUsd,
+      realAskDepthUsd: a.realAskDepthUsd,
     },
     orderFlow: {
       netOrderFlow: a.netOrderFlow,
@@ -269,59 +242,33 @@ function groupAnalytics(a: OrderBookAnalytics, book: OrderBook): OrderBookAnalyt
       sellVolume: a.sellVolume,
       tradeCount: a.tradeCount,
       avgTradeSize: a.avgTradeSize,
-      ordersPerMinute: a.ordersPerMinute,
-      newOrdersPerSecond: a.newOrdersPerSecond,
-      executionSpeedSeconds: a.executionSpeedSeconds,
-      executionSpeedTradesPerSecond: a.executionSpeedTradesPerSecond,
+      tradesLastMinute: a.tradesLastMinute,
       flowBias:
         a.netOrderFlow > 100 ? 'BUY_DOMINANT' :
         a.netOrderFlow < -100 ? 'SELL_DOMINANT' : 'BALANCED',
     },
-    slippage: {
-      buy: {
-        usd100: a.slippage100,
-        usd500: a.slippage500,
-        usd1000: a.slippage1000,
-        usd5000: a.slippage5000,
-      },
-      sell: {
-        usd100: a.sellSlippage100,
-        usd500: a.sellSlippage500,
-        usd1000: a.sellSlippage1000,
-        usd5000: a.sellSlippage5000,
-      },
-      note: 'Slippage % = cost above best price when walking the order book for that USD size',
+    tradeCost: {
+      ladder: a.costLadder,
+      maxTradeableUsd: a.maxTradeableUsd,
+      roundTripCents100: a.roundTripCents100,
+      note:
+        'Cents vs fair value to fill each size, and to round-trip it. A null cost with ' +
+        'a reason means real depth cannot fill that size — not that the cost is zero.',
     },
     whaleActivity: {
       score: a.whaleActivity,
       scoreLabel: labelWhaleScore(a.whaleActivity),
       orders: a.whaleOrders,
+      sampleSize: a.whaleSampleSize,
+      gateReason: a.whaleGateReason,
       description:
-        a.whaleOrders.length > 0
-          ? `${a.whaleOrders.length} whale order(s) detected (>2σ above mean trade size). ` +
-            `Largest: ${a.whaleOrders[0]?.size?.toFixed(0)} shares @ ${a.whaleOrders[0]?.price?.toFixed(4)}`
-          : 'No significant whale orders detected in recent trades',
-    },
-    patterns: {
-      bookChurnScore: a.bookChurnScore,
-      bookChurnRisk:
-        a.bookChurnScore >= 70 ? 'HIGH' :
-        a.bookChurnScore >= 40 ? 'MEDIUM' : 'LOW',
-      marketMakerScore: a.marketMakerScore,
-      marketMakerPresence:
-        a.marketMakerScore >= 70 ? 'STRONG' :
-        a.marketMakerScore >= 40 ? 'MODERATE' : 'WEAK',
-      cancellationCount: a.cancellationCount,
-      cancellationVolume: a.cancellationVolume,
-      cancellationSuspicion:
-        a.cancellationCount >= 10 ? 'HIGH' :
-        a.cancellationCount >= 3 ? 'MEDIUM' : 'LOW',
-    },
-    prediction: {
-      compositeImbalanceScore: a.compositeImbalanceScore,
-      bias: labelBias(upProb),
-      confidence: labelConfidence(upProb),
-      explanation: buildExplanation(upProb, a.bidAskImbalance, a.netOrderFlow),
+        a.whaleGateReason
+          ? a.whaleGateReason
+          : topWhale
+            ? `${a.whaleOrders.length} outlier-sized trade(s) over ${a.whaleSampleSize} trades. ` +
+              `Largest: ${topWhale.size.toFixed(0)} shares @ ${topWhale.price.toFixed(4)} ` +
+              `(${topWhale.sizeVsMedian.toFixed(1)}x median, modified z ${topWhale.modifiedZ.toFixed(1)})`
+            : `No outlier-sized trades across ${a.whaleSampleSize} trades`,
     },
     volatility: {
       realized: a.realizedVolatility,
@@ -332,11 +279,8 @@ function groupAnalytics(a: OrderBookAnalytics, book: OrderBook): OrderBookAnalyt
         a.volatilityForecast > 4 ? 'MODERATE_VOLATILITY' : 'LOW_VOLATILITY',
     },
     liquidity: {
-      score: a.liquidityScore,
-      assessment:
-        a.liquidityScore >= 70 ? 'EXCELLENT' :
-        a.liquidityScore >= 50 ? 'GOOD' :
-        a.liquidityScore >= 30 ? 'MODERATE' : 'THIN',
+      roundTripCents100: a.roundTripCents100,
+      assessment: labelLiquidity(a.roundTripCents100),
       change: a.liquidityChange,
       trend: liqTrend,
     },
@@ -374,7 +318,10 @@ async function analyzeMarket(market: GammaMarket): Promise<TokenOrderbook[]> {
       const tokenTrades = trades.filter(t => {
         if (t.asset) return t.asset === tokenId
         if (t.outcomeIndex !== undefined) return t.outcomeIndex === idx
-        return true
+        // Dropped, not smeared. This used to `return true`, which put every
+        // unlabelled trade into EVERY token's list — so one match became two, and
+        // its size was counted twice in the whale baseline.
+        return false
       })
 
       const raw = computeOrderBookAnalytics(book, tokenTrades, priceHistory, previousSnapshot, minTickSize)
@@ -399,19 +346,21 @@ async function analyzeMarket(market: GammaMarket): Promise<TokenOrderbook[]> {
 /**
  * GET /api/events/[eventSlug]/orderbook
  *
- * Returns full Level-2 / Level-3 orderbook analytics for every market within
- * a Polymarket event. Works for any event category: sports, politics, crypto,
- * entertainment, science — anything.
+ * Level-2 orderbook DESCRIPTION for every market within a Polymarket event. Works
+ * for any category: sports, politics, crypto, entertainment, science.
+ *
+ * Deliberately makes no directional claim. The gated signal — score, terms, risk
+ * vetoes — lives in /api/live-orderbook; duplicating a weaker version of it here is
+ * what produced two different "composite imbalance" numbers on one page.
  *
  * Metrics computed:
- *   • Bid/Ask imbalance           • Market depth (5 + 10 levels)
- *   • Order flow (net, buy/sell)  • Cancellations
- *   • New orders per second       • Execution speed
- *   • Hidden / iceberg liquidity  • Whale activity
- *   • Spoofing patterns           • Market maker behavior
- *   • Support & resistance        • Next-tick up/down probability
- *   • Expected slippage ($100–$5k) • Liquidity score + trend
- *   • Volatility (realized + implied + forecast)
+ *   • Bid/ask imbalance            • Depth, 5 and 10 levels, raw and phantom-filtered
+ *   • Order flow (net, buy/sell)   • Trades printed in the last 60s
+ *   • Cost ladder: cents vs fair value to fill and to round-trip $100–$5k,
+ *     with a reason instead of a number when depth cannot fill the size
+ *   • Outlier-sized trades (median/MAD modified z, gated on sample size)
+ *   • Volatility (realized + liquidity-stress proxy + blend)
+ *   • Round-trip cost in cents, plus its change vs the previous snapshot
  *
  * Parameters:
  *   ?markets=1  — number of markets to analyze per event (default 3, max 6)
@@ -494,21 +443,20 @@ export default async function handler(
     const allTokens = marketResults.flatMap(m => m.tokens)
     const totalTokens = allTokens.length
 
-    const avgLiquidityScore = totalTokens > 0
-      ? allTokens.reduce((s, t) => s + t.raw.liquidityScore, 0) / totalTokens
-      : 0
+    // Averaged over the tokens that HAVE a round-trip cost. Averaging in a null as
+    // a zero would report an untradeable book as free to trade, which is backwards.
+    const rtCosts = allTokens
+      .map(t => t.raw.roundTripCents100)
+      .filter((c): c is number => c != null)
+    const avgRoundTripCents100 = rtCosts.length > 0
+      ? Number((rtCosts.reduce((s, c) => s + c, 0) / rtCosts.length).toFixed(3))
+      : null
 
     const avgSpread = totalTokens > 0
       ? allTokens.reduce((s, t) => s + t.raw.spread, 0) / totalTokens
       : 0
 
     const highestWhale = allTokens.reduce((m, t) => Math.max(m, t.raw.whaleActivity), 0)
-
-    // Dominant bias across all tokens
-    const avgUpProb = totalTokens > 0
-      ? allTokens.reduce((s, t) => s + (t.raw.compositeImbalanceScore / 100), 0) / totalTokens
-      : 0.5
-    const overallBias = labelBias(avgUpProb)
 
     const response: EventOrderbookResponse = {
       eventSlug,
@@ -521,14 +469,16 @@ export default async function handler(
       summary: {
         totalMarkets: markets.length,
         totalTokensAnalyzed: totalTokens,
-        overallBias,
+        tokensWithRoundTrip: rtCosts.length,
+        avgRoundTripCents100,
         highestWhaleActivity: highestWhale,
-        avgLiquidityScore: Math.round(avgLiquidityScore),
         avgSpread: Number(avgSpread.toFixed(4)),
         tip:
           `Each token in "markets[].tokens[]" contains a "grouped" object with all ` +
-          `L2/L3 metrics organized by category (spread, depth, orderFlow, slippage, ` +
-          `whaleActivity, patterns, prediction, hiddenLiquidity, volatility, liquidity).`,
+          `L2 metrics organized by category (spread, depth, orderFlow, tradeCost, ` +
+          `whaleActivity, volatility, liquidity). Directional scoring lives in ` +
+          `/api/live-orderbook, which runs the gated signal pipeline; this route is ` +
+          `book description only and deliberately makes no up/down claim.`,
       },
     }
 

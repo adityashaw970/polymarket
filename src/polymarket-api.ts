@@ -96,6 +96,14 @@ type RawTrade = {
   eventSlug?: string
   outcome?: string
   transactionHash?: string
+  /**
+   * Polymarket returns TWO always-different labels for every wallet: `name` is the
+   * one the trader chose, `pseudonym` is auto-generated ("Chilly-Jewelry"). Both are
+   * human-looking, so a panel showing one and a panel showing the other makes a
+   * single trader read as two different people doing the same trade. Both are
+   * carried through deliberately; see `UserTrade.traderName`.
+   */
+  name?: string
   pseudonym?: string
   bio?: string
   profileImage?: string
@@ -295,6 +303,9 @@ function normalizeTrade(row: RawTrade): UserTrade {
     hashId: row.transactionHash || '',
     asset: row.asset || '',
     outcomeIndex: row.outcomeIndex,
+    // Carry the chosen name too. Picking only one of the two labels here is what
+    // made the same wallet appear under two names in different panels.
+    traderName: row.name || undefined,
   }
 }
 
