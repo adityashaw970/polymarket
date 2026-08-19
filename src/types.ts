@@ -90,26 +90,66 @@ export interface UserTrade {
 }
 
 /**
- * The single label for a trader, everywhere.
+ * THE ONE PLACE A WALLET BECOMES A NAME.
  *
- * Polymarket gives every wallet two human-looking labels — a chosen `name` and an
- * auto-generated `pseudonym` — and they differ on 100% of rows. Rendering one in a
- * whale panel and the other in a holders panel is what made a single trader look
- * like two people making the same trade. Route every trader label through this, so
- * identity is the WALLET and the label is derived from it, never the reverse.
+ * Polymarket hands back two human-looking labels for every wallet — a chosen
+ * `name` and an auto-generated `pseudonym` ("Chilly-Jewelry") — and they differ on
+ * essentially every row. Before this existed, five separate expressions across the
+ * API layer each picked between them with a slightly different fallback chain, so
+ * ONE wallet could render as TWO different people depending on which panel you
+ * were looking at, or change name in place the moment a detail request resolved.
+ * That is what made a single deduped trade look like two whales agreeing.
+ *
+ * The precedence is deliberately NOT positional. Every caller has to say which of
+ * its fields is a chosen name and which is a pseudonym, because a bare
+ * `a || b || c` chain is exactly the thing that drifted — it looks correct at each
+ * site and is inconsistent across them.
+ *
+ * Identity is the WALLET. The label is derived from it and is never used to
+ * aggregate, group, or dedupe anything.
  */
+export function walletLabel(w: {
+  wallet: string
+  /** The name the trader set: Polymarket `name`, `userDisplayName`, profile `displayName`. */
+  chosenName?: string | null
+  /** Polymarket's generated handle: `pseudonym`, `userUsername`, profile `username`. */
+  pseudonym?: string | null
+}): string {
+  const chosen = w.chosenName?.trim() || undefined
+  // Polymarket substitutes "0xADDRESS" or "0xADDRESS-timestamp" for the name when a
+  // trader never set one. That is not a name, it is the wallet with noise appended,
+  // and it is strictly worse than the pseudonym — so it loses to it, but still beats
+  // nothing at all.
+  const usable = chosen && !/^0x[0-9a-f]{40}(-\d+)?$/i.test(chosen) ? chosen : undefined
+  const pseudonym = w.pseudonym?.trim() || undefined
+  // `|| undefined` on both, not `?.trim()` alone: a whitespace-only name trims to ''
+  // which is not nullish, so `??` would happily return it and render a blank label.
+  return usable ?? pseudonym ?? chosen ?? shortWallet(w.wallet)
+}
+
+/** `0x1234…abcd`. The fallback when a wallet has no name of any kind. */
+export function shortWallet(wallet: string): string {
+  if (!wallet) return 'unknown'
+  return wallet.length <= 12 ? wallet : `${wallet.slice(0, 6)}…${wallet.slice(-4)}`
+}
+
+/** `walletLabel` for a trade row off the Data API. */
 export function traderLabel(t: {
   proxyWallet: string
   traderName?: string
   userUsername?: string
 }): string {
-  const chosen = t.traderName?.trim()
-  // Polymarket substitutes "0xADDRESS-timestamp" as the name when a trader never set
-  // one; that is not a name, it is the wallet with noise appended.
-  const usable = chosen && !/^0x[0-9a-f]{40}-\d+$/i.test(chosen) ? chosen : undefined
-  return usable
-    ?? t.userUsername?.trim()
-    ?? `${t.proxyWallet.slice(0, 6)}…${t.proxyWallet.slice(-4)}`
+  return walletLabel({ wallet: t.proxyWallet, chosenName: t.traderName, pseudonym: t.userUsername })
+}
+
+/** `walletLabel` for a holder row off the Data API's `/holders` shape. */
+export function holderLabel(h: {
+  proxyWallet?: string
+  wallet?: string
+  name?: string
+  pseudonym?: string
+}): string {
+  return walletLabel({ wallet: h.proxyWallet ?? h.wallet ?? '', chosenName: h.name, pseudonym: h.pseudonym })
 }
 
 export interface UserActivity {

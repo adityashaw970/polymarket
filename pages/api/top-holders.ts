@@ -2,7 +2,7 @@ import type { NextApiRequest, NextApiResponse } from 'next'
 import { polymarketAPI } from '../../polymarket-api'
 import { cache } from '../../cache'
 import { createSuccessResponse, createErrorResponse, pLimit } from '../../utils'
-import { APIResponse, GammaMarket } from '../../types'
+import { APIResponse, GammaMarket, holderLabel } from '../../types'
 
 // Event-wide mode pools holders across every market in an event, then enriches
 // up to 100 wallets — more upstream calls than the single-market path, so give
@@ -12,8 +12,15 @@ export const config = { maxDuration: 60 }
 export interface TopHolder {
   rank: number
   proxyWallet: string
-  username?: string
-  displayName?: string
+  /**
+   * The single rendered name for this wallet, from `holderLabel`.
+   *
+   * Deliberately one field rather than the `username` + `displayName` pair this
+   * used to carry: those were computed by two different rules from the same two
+   * source fields, so two panels reading two fields showed one wallet as two
+   * people. A single field removes the choice at the type level.
+   */
+  label: string
   profileImage?: string
   outcome: string
   outcomeIndex: number
@@ -388,8 +395,7 @@ async function fetchOutcomeHolders(
         const holder: TopHolder = {
           rank: idx + 1,
           proxyWallet: raw.proxyWallet,
-          username: (raw.name && !raw.name.startsWith('0x')) ? raw.name : (raw.pseudonym || raw.name || undefined),
-          displayName: raw.name || raw.pseudonym || undefined,
+          label: holderLabel(raw),
           profileImage: raw.profileImageOptimized || raw.profileImage,
           outcome: outcomeName,
           outcomeIndex,
@@ -419,8 +425,7 @@ async function fetchOutcomeHolders(
     return {
       rank: idx + 1,
       proxyWallet: raw.proxyWallet,
-      username: (raw.name && !raw.name.startsWith('0x')) ? raw.name : (raw.pseudonym || raw.name || undefined),
-      displayName: raw.name || raw.pseudonym || undefined,
+      label: holderLabel(raw),
       profileImage: raw.profileImageOptimized || raw.profileImage,
       outcome: outcomeName,
       outcomeIndex,
@@ -569,8 +574,7 @@ function holderFromLeg(rep: PooledLeg, rank: number, marketCount: number, liveDa
   return {
     rank,
     proxyWallet: rep.proxyWallet,
-    username: (rep.name && !rep.name.startsWith('0x')) ? rep.name : (rep.pseudonym || rep.name || undefined),
-    displayName: rep.name || rep.pseudonym || undefined,
+    label: holderLabel(rep),
     profileImage: rep.profileImageOptimized || rep.profileImage,
     outcome: rep.outcome,
     outcomeIndex: rep.outcomeIndex,

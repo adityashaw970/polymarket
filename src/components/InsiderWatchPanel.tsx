@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { APIResponse, LargeTrade } from '../types'
+import { APIResponse, LargeTrade, walletLabel } from '../types'
 import { LARGE_VOLUME_SHARE_THRESHOLDS } from '../constants'
 import { formatCurrency, formatDate, formatDaysAgo, formatNumber } from '../utils'
 
@@ -53,7 +53,6 @@ const WINDOW_OPTIONS: { value: Window; label: string; long: string }[] = [
 ]
 const windowLong = (w: Window) => WINDOW_OPTIONS.find((o) => o.value === w)?.long ?? w
 
-const shortWallet = (w: string) => `${w.slice(0, 6)}...${w.slice(-4)}`
 const rowKey = (t: LargeTrade) =>
   t.hashId || `${t.wallet}:${t.timestamp}:${t.sharesTraded}:${t.price}`
 
@@ -361,8 +360,17 @@ export function InsiderWatchPanel({ onTraderClick }: InsiderWatchPanelProps) {
             const key = rowKey(trade)
             const isExpanded = expandedKey === key
             const detail = details[trade.wallet]
-            const name =
-              detail?.data?.displayName || trade.userUsername || shortWallet(trade.wallet)
+            // Computed from the trade row alone and never overwritten by the detail
+            // response. The old expression preferred `detail.displayName` the moment it
+            // arrived, so expanding a row visibly renamed the wallet — the same trader
+            // reading as two people depending on what had loaded.
+            const name = walletLabel({ wallet: trade.wallet, pseudonym: trade.userUsername })
+            // The profile can know a chosen name the tape did not carry. Shown as extra
+            // information in the expanded panel, not as a replacement for the label.
+            const profileName =
+              detail?.data?.displayName && detail.data.displayName !== name
+                ? detail.data.displayName
+                : null
             const w = detailWindow[trade.wallet] ?? '1m'
 
             return (
@@ -443,8 +451,13 @@ export function InsiderWatchPanel({ onTraderClick }: InsiderWatchPanelProps) {
                                 onClick={() => onTraderClick?.(trade.wallet)}
                                 className="block truncate text-sm font-semibold text-sky-400 hover:underline cursor-pointer"
                               >
-                                {detail.data.displayName || shortWallet(trade.wallet)}
+                                {name}
                               </button>
+                              {profileName && (
+                                <div className="truncate text-[10px] text-slate-400">
+                                  profile name: {profileName}
+                                </div>
+                              )}
                               <span className="font-mono text-[10px] text-slate-500">{trade.wallet}</span>
                             </div>
                           </div>

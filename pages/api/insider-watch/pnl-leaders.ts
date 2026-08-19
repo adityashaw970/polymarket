@@ -9,6 +9,7 @@ import {
   downsamplePnLSeries,
 } from '@/insider-pnl-analyzer'
 import { createErrorResponse, createSuccessResponse } from '@/utils'
+import { walletLabel } from '@/types'
 import type { APIResponse, LeaderboardUser, PnLPoint } from '@/types'
 
 // ============================================================================
@@ -226,7 +227,11 @@ async function analyzeCandidate(user: LeaderboardUser, window: Window): Promise<
 
     return {
       wallet: user.proxyWallet,
-      displayName: user.userDisplayName || user.userUsername,
+      displayName: walletLabel({
+        wallet: user.proxyWallet,
+        chosenName: user.userDisplayName,
+        pseudonym: user.userUsername,
+      }),
       profileImage: user.profileImage,
       pnl: user.pnl,
       netPnl: metrics.netPnl,

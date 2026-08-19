@@ -4,6 +4,7 @@ import { cache } from '@/cache'
 import { polymarketAPI, RateLimitError } from '@/polymarket-api'
 import { createErrorResponse, createSuccessResponse } from '@/utils'
 import { BIG_HOLDER_DEFAULTS } from '@/constants'
+import { holderLabel } from '@/types'
 import type { APIResponse, BigHolder, BigHolderMarket, GammaMarket } from '@/types'
 
 // ============================================================================
@@ -379,8 +380,7 @@ async function analyzeMarket(market: ScanMarket): Promise<BigHolder[]> {
     const idx = agg.bestIdx
     rows.push({
       wallet: agg.wallet,
-      displayName:
-        agg.name && !agg.name.startsWith('0x') ? agg.name : agg.pseudonym || agg.name || undefined,
+      displayName: holderLabel({ wallet: agg.wallet, name: agg.name, pseudonym: agg.pseudonym }),
       profileImage: agg.profileImage,
       conditionId: market.conditionId,
       marketTitle: market.title,

@@ -873,14 +873,14 @@ function TopHoldersPanel({
                         ) : (
                           <div className="w-6 h-6 rounded-full shrink-0 bg-linear-to-br from-violet-500/40 to-sky-500/40 flex items-center justify-center">
                             <span className="text-[14px] font-bold text-white">
-                              {(holder.username || holder.proxyWallet).slice(0, 1).toUpperCase()}
+                              {holder.label.slice(0, 1).toUpperCase()}
                             </span>
                           </div>
                         )}
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5" title={holder.username || holder.proxyWallet}>
+                          <div className="flex items-center gap-1.5" title={`${holder.label} · ${holder.proxyWallet}`}>
                             <span className="text-[11px] font-semibold text-white truncate">
-                              {holder.username || holder.proxyWallet}
+                              {holder.label}
                             </span>
                           </div>
                           <div className="flex items-center gap-1 mt-0.5">

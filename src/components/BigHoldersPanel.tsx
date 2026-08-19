@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+import { walletLabel } from '../types'
 import type { APIResponse, BigHolder } from '../types'
 import { BIG_HOLDER_DEFAULTS, BIG_HOLDER_SCAN_DEPTHS, BIG_HOLDER_VALUE_THRESHOLDS } from '../constants'
 import { formatCurrency, formatDate, formatDaysAgo, formatNumber } from '../utils'
@@ -85,11 +86,12 @@ const WINDOW_OPTIONS: { value: Window; label: string; long: string }[] = [
 const windowLong = (w: Window) => WINDOW_OPTIONS.find((o) => o.value === w)?.long ?? w
 
 const valueLabel = (n: number) => `$${(n / 1000).toLocaleString()}k`
-const shortWallet = (w: string) => `${w.slice(0, 6)}...${w.slice(-4)}`
 // One row per wallet now (holdings are deduped/aggregated server-side), so the
 // wallet address alone is a stable, unique key.
 const holderKey = (h: BigHolder) => h.wallet
-const walletLabel = (h: BigHolder) => h.displayName || shortWallet(h.wallet)
+// The API already resolved this wallet's one label through `holderLabel`; this only
+// covers the case where it carried none at all.
+const rowLabel = (h: BigHolder) => walletLabel({ wallet: h.wallet, chosenName: h.displayName })
 const pnlColor = (v: number) => (v > 0 ? 'text-emerald-300' : v < 0 ? 'text-rose-300' : 'text-slate-300')
 
 /** Compact inline sparkline of a wallet's cumulative-P&L graph. */
@@ -433,7 +435,13 @@ export function BigHoldersPanel({ onTraderClick }: BigHoldersPanelProps) {
             const key = holderKey(h)
             const isExpanded = expandedKey === key
             const detail = details[h.wallet]
-            const name = detail?.data?.displayName || walletLabel(h)
+            // Fixed at scan time. Letting the detail response win here made a wallet
+            // rename itself on expand — one holder reading as two people.
+            const name = rowLabel(h)
+            const profileName =
+              detail?.data?.displayName && detail.data.displayName !== name
+                ? detail.data.displayName
+                : null
             const w = detailWindow[h.wallet] ?? '1m'
             const marketCount = h.marketCount ?? 1
             const multi = marketCount > 1
@@ -587,8 +595,13 @@ export function BigHoldersPanel({ onTraderClick }: BigHoldersPanelProps) {
                                 onClick={() => onTraderClick?.(h.wallet)}
                                 className="block truncate text-sm font-semibold text-sky-400 hover:underline cursor-pointer"
                               >
-                                {detail.data.displayName || shortWallet(h.wallet)}
+                                {name}
                               </button>
+                              {profileName && (
+                                <div className="truncate text-[10px] text-slate-400">
+                                  profile name: {profileName}
+                                </div>
+                              )}
                               <span className="font-mono text-[10px] text-slate-500">{h.wallet}</span>
                             </div>
                           </div>

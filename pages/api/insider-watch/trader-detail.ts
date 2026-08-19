@@ -10,6 +10,7 @@ import {
   daysAgo,
   isValidWalletAddress,
 } from '@/utils'
+import { walletLabel } from '@/types'
 import type {
   APIResponse,
   LeaderboardUser,
@@ -179,11 +180,15 @@ export default async function handler(
 
     const detail: TraderDetail = {
       wallet,
-      displayName:
-        profile?.displayName ||
-        profile?.username ||
-        boardRow?.userDisplayName ||
-        boardRow?.userUsername,
+      // Same rule as every other surface. The profile is richer than the tape, so
+      // this can reveal a chosen name the live row did not carry — the panel treats
+      // that as extra information rather than replacing the row's own label, so a
+      // wallet never renames itself when you expand it.
+      displayName: walletLabel({
+        wallet,
+        chosenName: profile?.displayName || boardRow?.userDisplayName,
+        pseudonym: profile?.username || boardRow?.userUsername,
+      }),
       profileImage: profile?.profileImage || boardRow?.profileImage,
       joinedAt,
       joinedDaysAgo: joinedAt > 0 ? daysAgo(joinedAt) : 0,
