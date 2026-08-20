@@ -594,7 +594,12 @@ describe('calibration lock', () => {
     expect(flow.FLOW_CONFIG.calibrated).toBe(false)
     expect(s.expectedEdgeCents).toBe(0)
     expect(s.calibrationWarning).toMatch(/UNCALIBRATED/)
-    expect(s.calibrationWarning).toMatch(/backtest-signal/)
+    // Names the instrument that can actually measure the edge. It used to point at
+    // scripts/backtest-signal.ts, which predates this engine and backtests the older
+    // imbalance-only signal against price history — so following the instruction
+    // could never produce a FLOW_EDGE_CENTS_AT_100 for this composite.
+    expect(s.calibrationWarning).toMatch(/track-record/)
+    expect(s.calibrationWarning).toMatch(/FLOW_EDGE_CENTS_AT_100/)
   })
 
   it('cannot clear the risk gates, no matter how strong the score looks', () => {

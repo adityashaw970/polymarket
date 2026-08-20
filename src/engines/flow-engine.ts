@@ -17,8 +17,13 @@
 // it can be watched and calibrated against real outcomes, but its
 // `expectedEdgeCents` is 0 until `FLOW_CALIBRATED=true`, and the tradeability
 // gate refuses any order with no positive edge. The signal is visible; it cannot
-// size. Turning it on is a deliberate act that requires backtest evidence
-// (scripts/backtest-signal.ts, out-of-sample hit rate > 55% at n >= 200).
+// size. Turning it on is a deliberate act that requires measured evidence, and the
+// instrument that measures it is the TRACK RECORD (`src/track-record.ts`), not
+// `scripts/backtest-signal.ts` — that script predates this engine and backtests the
+// older imbalance-only signal against Polymarket's price history. The track record
+// grades stored signals from THIS engine against fair value one horizon later and
+// buckets them by conviction, which is the only thing that can answer "what is a
+// point of conviction worth in cents".
 //
 // What feeds the score, all from real observed data:
 //   flowDelta       EWMA of signed trade notional (recent buying vs selling)
@@ -554,7 +559,11 @@ export function computeFlowSignal(input: FlowEngineInput): FlowEngineSignal {
     expectedEdgeCents,
     calibrationWarning: FLOW_CONFIG.calibrated
       ? undefined
-      : 'UNCALIBRATED — signal is display-only. Run scripts/backtest-signal.ts and set ' +
-        'FLOW_CALIBRATED=true with a measured FLOW_EDGE_CENTS_AT_100 before this can size.',
+      : 'UNCALIBRATED — signal is display-only. Calibrate from the track record ' +
+        '(/api/signals/track-record): it grades every stored signal against fair value one ' +
+        'horizon later and buckets the result by conviction. Set FLOW_EDGE_CENTS_AT_100 from the ' +
+        'top bucket\'s mean edge, and FLOW_CALIBRATED=true only once that bucket is ' +
+        'distinguishable from a lower one. scripts/backtest-signal.ts does NOT measure this — it ' +
+        'backtests the older imbalance-only signal against price history.',
   }
 }
