@@ -227,6 +227,29 @@ describe('cadenceStats', () => {
     expect(o.scoreableTokens).toBe(1)
     expect(o.medianOfMediansMs).not.toBeNull()
   })
+
+  // The median of medians is a per-EVENT summary and a bad per-MARKET one. Observed
+  // live on a tennis event: ten dead or near-resolved books at the 5s heartbeat
+  // outvoted the one token with a moving book writing at ~1s, so the summary read 5s
+  // for a market trading at 1s. `worstP90Ms` is what survives that averaging.
+  it('surfaces the worst token rather than letting quiet ones outvote it', () => {
+    for (let i = 0; i < 8; i++) writeSeries(`c-quiet${i}`, 6, 5_000)
+    writeSeries('c-busy', 20, 1_000)
+    writeSeries('c-broken', 6, 45_000)
+
+    const o = writer.overallCadence(20_000)
+    expect(o.medianOfMediansMs).toBe(5_000) // the quiet majority
+    // The one token that cannot be graded is still visible, and by how much.
+    expect(o.worstP90Ms).toBe(45_000)
+    expect(o.scoreableTokens).toBe(9)
+    expect(o.measuredTokens).toBe(10)
+  })
+
+  it('reports no worst gap when nothing has been measured', () => {
+    writer.writeSnapshot(fv('c-single', 'h0'), 'recorder', NOW)
+    // Not 0 — a zero gap would read as a perfect cadence rather than as no data.
+    expect(writer.overallCadence(20_000).worstP90Ms).toBeNull()
+  })
 })
 
 // ============================================================================

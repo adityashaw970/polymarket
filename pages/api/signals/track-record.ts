@@ -1,5 +1,6 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
 
+import { getBookRecorder, type RecorderStatus } from '@/book-recorder'
 import { isStoreReady, storeStats } from '@/store/db'
 import { SERVABLE_LOOKBACK_MS, buildTrackRecord } from '@/track-record-store'
 import { TRACK_RECORD_DEFAULTS, type TrackRecord } from '@/track-record'
@@ -67,6 +68,25 @@ export interface TrackRecordResponse {
    * for. The executor reads this, not the score.
    */
   clearedForLiveOrders: boolean
+  /**
+   * Whether history is still being recorded, and densely enough to grade against.
+   *
+   * Here rather than only on `/api/live-orderbook` because this is the route that
+   * gets asked why the record is empty, and there are four different answers that
+   * look identical without it: nothing is being recorded, recording is too sparse to
+   * pair, the signals are simply still inside their horizon, or the pairing is
+   * genuinely failing. The first two are recording faults and the last two are not.
+   *
+   * Measured against `toleranceMs` below — the tolerance THIS request used, not the
+   * default. Asking "is the cadence good enough" against any other tolerance is how
+   * a 20.9s median passed for fine against a 20s one.
+   *
+   * Read-only: `status()` renews no leases. Opening this panel must not be what
+   * causes a market to be recorded, or the readout would be reporting on itself.
+   */
+  recording: RecorderStatus
+  /** The pairing tolerance used, so `recording.tokens[].scoreable` can be read. */
+  toleranceMs: number
 }
 
 export default function handler(
@@ -94,13 +114,16 @@ export default function handler(
     const lookbackMs = clampedNum(req.query.lookbackMs, DEFAULT_LOOKBACK_MS, 60_000, MAX_LOOKBACK_MS)
     const horizonMs = clampedNum(req.query.horizonMs, TRACK_RECORD_DEFAULTS.horizonMs, 5_000, 3_600_000)
 
+    // Tolerance scales with the horizon rather than sitting at a fixed 20s: at a
+    // 10s horizon a 20s tolerance would let the exit snapshot land before the
+    // entry one, scoring a move that ran the other way. Hoisted out of the call
+    // because the recording verdict has to be measured against this exact value.
+    const toleranceMs = Math.min(TRACK_RECORD_DEFAULTS.toleranceMs, Math.floor(horizonMs / 4))
+
     const trackRecord = buildTrackRecord({
       lookbackMs,
       horizonMs,
-      // Tolerance scales with the horizon rather than sitting at a fixed 20s: at a
-      // 10s horizon a 20s tolerance would let the exit snapshot land before the
-      // entry one, scoring a move that ran the other way.
-      toleranceMs: Math.min(TRACK_RECORD_DEFAULTS.toleranceMs, Math.floor(horizonMs / 4)),
+      toleranceMs,
       episodeGapMs: clampedNum(
         req.query.episodeGapMs,
         TRACK_RECORD_DEFAULTS.episodeGapMs,
@@ -117,6 +140,8 @@ export default function handler(
       trackRecord,
       store: storeStats(),
       clearedForLiveOrders: trackRecord.sufficientToCalibrate,
+      recording: getBookRecorder().status(toleranceMs),
+      toleranceMs,
     }
 
     // Short cache: the answer moves per episode, and a client that re-renders on

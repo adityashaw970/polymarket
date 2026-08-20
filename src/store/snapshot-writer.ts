@@ -230,15 +230,32 @@ export function overallCadence(toleranceMs: number): {
   tokens: number
   written: number
   failed: number
-  /** Median of the per-token median gaps — the statistic that found the bug. */
+  /**
+   * Median of the per-token median gaps — the statistic that found the bug.
+   *
+   * Read it with the token counts, never alone. Measured on a live tennis event it
+   * reported 5033ms while the one token with a moving book was writing at 1048ms:
+   * ten dead or near-resolved books on the same event sat at the heartbeat interval
+   * and outvoted it. That is a true summary of the event and a bad summary of the
+   * market anyone is trading, which is why the verdict below is per-token.
+   */
   medianOfMediansMs: number | null
   /** Tokens whose p90 gap is inside tolerance, over tokens with a gap sample. */
   scoreableTokens: number
   measuredTokens: number
+  /**
+   * The worst p90 gap any token is showing.
+   *
+   * The number that says how badly a failing token is failing. `scoreableTokens`
+   * says two of twelve are too sparse; this says whether they are at 21s against a
+   * 20s tolerance or at four minutes, and those call for different responses.
+   */
+  worstP90Ms: number | null
 } {
   const per = [...state.keys()].map((t) => cadenceStats(t, toleranceMs))
   const medians = per.map((p) => p.medianGapMs).filter((m): m is number => m != null).sort((a, b) => a - b)
   const measured = per.filter((p) => p.scoreable != null)
+  const p90s = measured.map((p) => p.p90GapMs).filter((m): m is number => m != null)
   return {
     tokens: per.length,
     written: per.reduce((a, p) => a + p.written, 0),
@@ -246,6 +263,7 @@ export function overallCadence(toleranceMs: number): {
     medianOfMediansMs: quantile(medians, 0.5),
     scoreableTokens: measured.filter((p) => p.scoreable).length,
     measuredTokens: measured.length,
+    worstP90Ms: p90s.length > 0 ? Math.max(...p90s) : null,
   }
 }
 
