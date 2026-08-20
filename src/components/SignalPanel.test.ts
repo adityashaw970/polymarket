@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { evaluationVerdict } from './SignalPanel'
+import { convictionMath, evaluationVerdict } from './SignalPanel'
 import type { EvaluationStatus } from '../signal-pipeline'
 
 // ============================================================================
@@ -146,5 +146,79 @@ describe('evaluationVerdict', () => {
     // And none of them is empty prose. "cannot arm" with no explanation is the same
     // dead end as "0/5" with no explanation.
     for (const v of verdicts) expect(v.line.length).toBeGreaterThan(20)
+  })
+})
+
+// ============================================================================
+// THE RULE: the panel's own arithmetic must close
+// ============================================================================
+// A dashboard export on 2026-08-21 read:
+//
+//   composite +0.554  conviction 49.9 after ×0.10 illiquidity
+//
+// 55.4 × 0.10 is 5.5, not 49.9. `illiquidityPenalty` is the fraction of conviction
+// GIVEN UP and the engine spends it as `|raw| × (1 - penalty) × 100`, so printing it
+// behind a multiplication sign stated its complement. Every other number on the panel
+// is checkable by hand; this one silently was not.
+//
+// The tests below pin the arithmetic to the engine's formula rather than to a string,
+// so a later change to either has to change both.
+
+describe('convictionMath', () => {
+  /** The engine's formula, restated once so the tests compare against it, not a literal. */
+  const engineScore = (raw: number, penalty: number) => Math.abs(raw) * (1 - penalty) * 100
+
+  it('prints a product that actually equals the conviction shown', () => {
+    // The exact numbers off the broken export.
+    const raw = 0.554
+    const penalty = 0.1
+    const score = engineScore(raw, penalty)
+    const line = convictionMath(raw, score, penalty)
+
+    // The multiplier, not the haircut: 0.90.
+    expect(line).toMatch(/55\.4 × 0\.90 = conviction 49\.9/)
+    // And the haircut still stated, as a haircut.
+    expect(line).toMatch(/10% given up to illiquidity/)
+    // The thing the old line got wrong: the printed factor must never be the penalty.
+    expect(line).not.toMatch(/× 0\.10 =/)
+  })
+
+  it('says conviction is zeroed when the book cannot be round-tripped', () => {
+    // penalty === 1 is the inverted case. "×1.00" read as "no penalty applied" and
+    // meant the opposite, and it is the reading that would cost the most money.
+    const line = convictionMath(0.83, engineScore(0.83, 1), 1)
+    expect(line).toMatch(/conviction 0/)
+    expect(line).toMatch(/cannot be round-tripped/)
+    // No product at all: there is nothing to multiply and showing one invites the
+    // reader to check a sum that has no meaning.
+    expect(line).not.toMatch(/×/)
+  })
+
+  it('shows no haircut as no haircut', () => {
+    const line = convictionMath(-0.42, engineScore(-0.42, 0), 0)
+    expect(line).toMatch(/composite -0\.420/)
+    expect(line).toMatch(/42\.0 × 1\.00 = conviction 42\.0/)
+    expect(line).toMatch(/0% given up/)
+  })
+
+  it('closes the arithmetic across the whole penalty range', () => {
+    // A parse-and-multiply check, because the failure mode was a printed factor that
+    // did not reproduce the printed result — exactly what eyeballing misses.
+    for (const penalty of [0, 0.05, 0.25, 0.5, 0.75, 0.99]) {
+      const raw = 0.6
+      const line = convictionMath(raw, engineScore(raw, penalty), penalty)
+      const m = line.match(/([\d.]+) × ([\d.]+) = conviction ([\d.]+)/)
+      expect(m, `no product printed for penalty ${penalty}: ${line}`).not.toBeNull()
+      const [, before, factor, result] = m!
+      expect(Number(before) * Number(factor)).toBeCloseTo(Number(result), 1)
+    }
+  })
+
+  it('treats a non-finite penalty as fully zeroed rather than printing NaN', () => {
+    // `illiquidityPenalty` comes back as 1 for an unfillable book, but a NaN from
+    // upstream must not render as "NaN × NaN = conviction NaN".
+    const line = convictionMath(0.5, Number.NaN, Number.NaN)
+    expect(line).toMatch(/conviction 0/)
+    expect(line).not.toMatch(/NaN/)
   })
 })

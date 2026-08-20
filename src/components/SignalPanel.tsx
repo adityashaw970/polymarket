@@ -224,6 +224,39 @@ export function evaluationVerdict(ev: EvaluationStatus): EvaluationVerdict {
   }
 }
 
+// ============================================================================
+// The conviction arithmetic, spelled out so it can be checked
+// ============================================================================
+// `illiquidityPenalty` is a HAIRCUT, not a multiplier: 0 is free, 1 is worthless,
+// and the engine spends it as `|raw| × (1 - penalty) × 100`. The panel used to print
+// the haircut with a multiplication sign — "conviction 49.9 after ×0.10 illiquidity"
+// on a composite of +0.554 — so a reader checking 55.4 × 0.10 against the displayed
+// 49.9 found that the panel's own arithmetic did not close. On the one block whose
+// entire purpose is being auditable, that is worse than showing nothing.
+//
+// It inverts at the extreme, which is where it matters most: a book that cannot be
+// round-tripped gets `penalty = 1`, printed "×1.00", which reads as "no penalty
+// applied" and means "conviction zeroed".
+//
+// Pure and exported for the same reason `evaluationVerdict` is — the arithmetic is
+// asserted against the engine's formula in a test rather than re-derived by eye.
+
+export function convictionMath(raw: number, score: number, penalty: number): string {
+  const composite = `composite ${raw >= 0 ? '+' : ''}${fmt(raw, 3)}`
+
+  // Not round-trippable. There is no product to show because nothing survives.
+  if (!Number.isFinite(penalty) || penalty >= 1) {
+    return `${composite} → conviction 0 — the book cannot be round-tripped, so conviction is zeroed entirely`
+  }
+
+  const kept = 1 - penalty
+  const beforeHaircut = Math.abs(raw) * 100
+  return (
+    `${composite} → ${fmt(beforeHaircut, 1)} × ${fmt(kept, 2)} = conviction ${fmt(score, 1)}` +
+    ` · ${fmt(penalty * 100, 0)}% given up to illiquidity`
+  )
+}
+
 const EVAL_TONE: Record<EvaluationTone, { box: string; text: string }> = {
   healthy: { box: 'border-white/8 bg-black/25', text: 'text-slate-400' },
   unobserved: { box: 'border-slate-400/25 bg-slate-400/8', text: 'text-slate-300' },
@@ -527,7 +560,11 @@ export function SignalPanel({
           <div className="mt-1 text-[10px] leading-snug text-amber-300/80">⚠ {s.tradeabilityReason}</div>
         )}
         <div className="mt-1 text-[10px] text-slate-500">
-          Conviction penalty from illiquidity: ×{fmt(s.illiquidityPenalty, 2)}
+          {/* The haircut named as a haircut. `illiquidityPenalty` is the fraction of
+              conviction GIVEN UP, so printing it after a "×" claimed the opposite. */}
+          {s.illiquidityPenalty >= 1
+            ? 'Illiquidity zeroes conviction here: the book cannot be round-tripped'
+            : `Illiquidity haircut: ${fmt(s.illiquidityPenalty * 100, 0)}% of conviction given up`}
           {' · '}fair value {fmt(s.fairValue.fairValue, 4)} vs mid {fmt(s.fairValue.midpoint, 4)}
           {(s.fairValue.phantomBids > 0 || s.fairValue.phantomAsks > 0) && (
             <span className="text-amber-300/70">
@@ -557,7 +594,7 @@ export function SignalPanel({
           ))}
         </div>
         <div className="mt-1.5 text-[10px] font-mono text-slate-500">
-          composite {s.raw >= 0 ? '+' : ''}{fmt(s.raw, 3)} → conviction {fmt(s.score, 1)} after ×{fmt(s.illiquidityPenalty, 2)} illiquidity
+          {convictionMath(s.raw, s.score, s.illiquidityPenalty)}
         </div>
       </div>
 
