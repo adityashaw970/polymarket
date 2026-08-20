@@ -33,8 +33,14 @@
 // could not have entered at, or could not exit without paying 4c of spread, is
 // not profit — that is what the round-trip cost check in the signal panel is
 // for. Realized P&L comes only from the `fills` table, from real orders.
+//
+// ── WHY THERE IS NO STORE IMPORT HERE ───────────────────────────────────────
+// This module is pure: rows in, statistics out. The store wiring lives in
+// `track-record-store.ts` so the UI can import these types and thresholds
+// without dragging `node:sqlite` into the browser bundle — and so every
+// statistic above can be tested against hand-built rows rather than a database.
 
-import { getRecentSignals, getSnapshotSeries, type SignalRow, type SnapshotRow } from './store/db'
+import type { SignalRow, SnapshotRow } from './store/db'
 
 // ---------------------------------------------------------------------------
 // Options
@@ -524,47 +530,4 @@ export function summarizeTrackRecord(
     verdict,
     sufficientToCalibrate,
   }
-}
-
-// ---------------------------------------------------------------------------
-// Store-backed entry point
-// ---------------------------------------------------------------------------
-
-/**
- * Build the track record from what is on disk. Server-only.
- *
- * `lookbackMs` bounds both the signals considered and the snapshot history loaded,
- * plus one horizon of headroom so a signal near the edge of the window can still
- * find its exit price.
- */
-export function buildTrackRecord(o: {
-  lookbackMs?: number
-  limit?: number
-  tokenId?: string
-  horizonMs?: number
-  toleranceMs?: number
-  episodeGapMs?: number
-  now?: number
-} = {}): TrackRecord {
-  const opts: TrackRecordOptions = {
-    horizonMs: o.horizonMs ?? TRACK_RECORD_DEFAULTS.horizonMs,
-    toleranceMs: o.toleranceMs ?? TRACK_RECORD_DEFAULTS.toleranceMs,
-    episodeGapMs: o.episodeGapMs ?? TRACK_RECORD_DEFAULTS.episodeGapMs,
-    now: o.now ?? Date.now(),
-  }
-
-  const lookbackMs = o.lookbackMs ?? 24 * 60 * 60 * 1000
-  const signals = getRecentSignals(o.limit ?? 5000, o.tokenId).filter(
-    (s) => s.ts >= opts.now - lookbackMs
-  )
-
-  const snapshotsByToken = new Map<string, SnapshotRow[]>()
-  for (const tokenId of new Set(signals.map((s) => s.tokenId))) {
-    // getSnapshotSeries returns oldest-first, which is what nearestSnapshot needs.
-    snapshotsByToken.set(tokenId, getSnapshotSeries(tokenId, lookbackMs + opts.horizonMs, 20_000))
-  }
-
-  const outcomes = pairSignalsToOutcomes(signals, snapshotsByToken, opts)
-  const episodes = groupIntoEpisodes(outcomes, opts)
-  return summarizeTrackRecord(signals, outcomes, episodes, opts)
 }

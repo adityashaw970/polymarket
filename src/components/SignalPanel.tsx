@@ -24,6 +24,7 @@ import type { TokenSignal } from '../signal-pipeline'
 import type { SignalTerm } from '../engines/flow-engine'
 import type { EventProbability } from '../event-state/provider'
 import type { MatchFailure } from '../event-state/map'
+import { TrackRecordPanel } from './TrackRecordPanel'
 
 function fmt(n: number | null | undefined, dec = 2): string {
   if (n == null || !Number.isFinite(n)) return '—'
@@ -324,6 +325,15 @@ export function SignalPanel({
           {s.calibrationWarning}
         </div>
       )}
+
+      {/* ── Track record ──────────────────────────────────────────────────────
+          Directly under the UNCALIBRATED banner, because the banner is a claim
+          about evidence and this is the evidence. Deliberately NOT scoped to the
+          current token: calibration is a property of the signal, not of one
+          market, and a per-market record would be underpowered on every market
+          forever — which reads as "no edge" when it means "not enough data yet".
+        */}
+      <TrackRecordPanel />
 
       {/* ── Economics: the only test that decides whether the score is worth acting on ── */}
       <div className="rounded-lg border border-white/8 bg-black/25 px-3 py-2">
