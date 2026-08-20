@@ -71,6 +71,16 @@ class FakeSource implements RunnerSource {
   }
 
   /**
+   * A synced book on a socket that has gone quiet — the state the 35s watchdog is
+   * about to tear down. Distinct from `setLive`: there the token is quiet and the
+   * socket is alive, here the socket itself is the thing that has stopped talking.
+   */
+  setFeedSilent(tokenId: string, feedAgeMs: number, bid = 0.40, ask = 0.42): this {
+    this.books.set(tokenId, reading(tokenId, bid, ask, { feedAgeMs }))
+    return this
+  }
+
+  /**
    * Whatever the recorder refuses to store. `getBook` returning null is how the
    * real feed reports a desync, an empty book, and a token it has not snapshotted
    * yet — all three mean the same thing here.
@@ -95,13 +105,22 @@ function book(tokenId: string, bid: number, ask: number): OrderBook {
   }
 }
 
-function reading(tokenId: string, bid: number, ask: number): BookReading {
+function reading(
+  tokenId: string,
+  bid: number,
+  ask: number,
+  age: { ageMs?: number; feedAgeMs?: number } = {},
+): BookReading {
   return {
     book: book(tokenId, bid, ask),
-    // The age of OUR copy, which is what the staleness gate asks about. Zero here,
-    // as it nearly is on the real socket.
-    ageMs: 0,
-    quiescenceMs: 0,
+    // Two ages, and the default is the interesting case rather than the easy one:
+    // a book that has not moved in 40s on a socket that answered a ping 300ms ago.
+    // That is a calm market, not a stale copy, and it is what most tokens on most
+    // events look like most of the time — `ageMs: 0` would have made every test
+    // below agree with a gate that was reading the wrong number.
+    ageMs: age.ageMs ?? 40_000,
+    quiescenceMs: age.ageMs ?? 40_000,
+    feedAgeMs: age.feedAgeMs ?? 300,
     hash: null,
     tickSize: 0.001,
     lastTradePrice: null,
@@ -429,8 +448,11 @@ describe('SignalRunner persistence', () => {
     // readable if each row says why it was kept.
     expect(parsed.by).toBe('runner')
     expect(parsed.kept).toBe('first observation')
-    // The age of OUR copy of the book, which is what the staleness gate ruled on.
-    expect(parsed.bookAgeMs).toBe(0)
+    // How long since this token last moved, and how long since the socket last said
+    // anything. Both, because they are different quantities and only the second one
+    // is what the staleness gate ruled on — see `SignalRunner staleness` below.
+    expect(parsed.bookAgeMs).toBe(40_000)
+    expect(parsed.feedAgeMs).toBe(300)
   })
 
   // The event feed is pushed by the route, not clocked here, so it ages between
@@ -454,6 +476,68 @@ describe('SignalRunner persistence', () => {
 function cfgDelta(r: InstanceType<typeof runnerMod.SignalRunner>): number {
   return r.status(NOW).config.persistScoreDelta
 }
+
+// ============================================================================
+// Staleness — the gate must ask about the socket, not about the token
+// ============================================================================
+// Measured on a live 12-token event: 288 of 888 stored rows blocked on `staleness`,
+// and the blocking gate flapped between `staleness` and `tradeability` 338 times.
+// Cause: the runner handed the gate `reading.ageMs` — time since THIS token last
+// moved — against a 2s limit written for polled books. On a synced delta stream that
+// number grows during precisely the calm stretches when our copy is most reliable,
+// so the gate blocked whenever a market stopped moving and unblocked on the next
+// tick that touched it.
+
+describe('SignalRunner staleness', () => {
+  it('does not block a calm market on a healthy socket', () => {
+    const tok = 'r-calm'
+    seedBuyTape(tok)
+    // The default fixture: this book has not moved in 40s, the socket answered
+    // 300ms ago. Twenty times the old 2s limit, and correctly not stale.
+    const r = new runnerMod.SignalRunner(new FakeSource().lease(tok).setLive(tok))
+    for (let i = 1; i <= 5; i++) r.tickNow(NOW + i * 1_000)
+
+    const ev = r.peek(tok)!
+    const staleness = ev.gates.gates.find((g) => g.gate === 'staleness')!
+    expect(staleness.pass).toBe(true)
+    expect(ev.gates.blockedBy).not.toBe('staleness')
+  })
+
+  it('blocks when the socket goes silent, even though the book is still in sync', () => {
+    const tok = 'r-silent'
+    seedBuyTape(tok)
+    const r = new runnerMod.SignalRunner(new FakeSource().lease(tok).setFeedSilent(tok, 20_000))
+    r.tickNow(NOW + 1_000)
+
+    expect(r.peek(tok)!.gates.blockedBy).toBe('staleness')
+    expect(r.peek(tok)!.gates.reason).toMatch(/feed silent/)
+  })
+
+  it('stores both ages, so a passing gate on a 40s-old book is reconstructable', () => {
+    const tok = 'r-both-ages'
+    seedBuyTape(tok)
+    const r = new runnerMod.SignalRunner(new FakeSource().lease(tok).setLive(tok))
+    r.tickNow(NOW + 1_000)
+
+    const parsed = JSON.parse(store.getRecentSignals(10, tok)[0].gatesJson)
+    // A row carrying only `bookAgeMs: 40000` next to a passing staleness gate reads
+    // as a bug in the gate. Both numbers, or the audit trail argues with itself.
+    expect(parsed.bookAgeMs).toBe(40_000)
+    expect(parsed.feedAgeMs).toBe(300)
+  })
+
+  it('keeps the blocking gate steady across a calm stretch instead of flapping', () => {
+    const tok = 'r-no-flap'
+    seedBuyTape(tok)
+    const r = new runnerMod.SignalRunner(new FakeSource().lease(tok).setLive(tok))
+    for (let i = 1; i <= 40; i++) r.tickNow(NOW + i * 1_000)
+
+    // The measured symptom, asserted directly: `gate:` rows are written only when
+    // the blocking gate CHANGES, so a flapping gate shows up here as a pile of them.
+    const flaps = keptReasons(tok).filter((k) => k.startsWith('gate:'))
+    expect(flaps).toHaveLength(0)
+  })
+})
 
 // ============================================================================
 // Leases — evaluation follows recording out as well as in

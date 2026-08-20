@@ -83,6 +83,9 @@ function reading(tokenId: string, bid: number, ask: number, ts = NOW): BookReadi
     book: book(tokenId, bid, ask, ts),
     ageMs: 0,
     quiescenceMs: 0,
+    // The recorder does not gate on staleness — it stores whatever the feed hands it
+    // as long as the book is synced — so this is present for the type and not read.
+    feedAgeMs: 0,
     hash: null,
     tickSize: 0.001,
     lastTradePrice: null,

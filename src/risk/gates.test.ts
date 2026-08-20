@@ -151,8 +151,58 @@ describe('staleness gate', () => {
     expect(v.reason).toMatch(/orderbook is 5\.0s stale/)
   })
 
+  // ── polled vs streamed: the same number, two different questions ──────────
+  // A poll goes out of date on its own, so 5s of age is 5s of not knowing. A synced
+  // delta stream holds every update the venue sent, so 5s of silence on one token is
+  // a market that did not move — and the socket proves it is alive with a ping every
+  // 10s. Reading the per-token number against the polled limit blocked 32% of
+  // evaluations on a live market for the crime of being calm.
+
+  it('does not call a quiet streamed book stale', () => {
+    const v = gates.evaluateGates(healthyCtx({ bookAgeMs: 5_000, bookSource: 'stream' }))
+    expect(v.pass).toBe(true)
+    const staleness = v.gates.find((g) => g.gate === 'staleness')!
+    // And it says which claim it verified. "book 5.0s old" next to a pass reads as a
+    // bug; "feed alive, last frame 5.0s ago" is the thing actually checked.
+    expect(staleness.reason).toMatch(/feed alive/)
+  })
+
+  it('still blocks a streamed book when the socket itself goes silent', () => {
+    // Above `maxFeedSilenceMs` but below the feed's own 35s watchdog, which is the
+    // window this gate exists to cover: `readyState === OPEN` on a dead socket.
+    const v = gates.evaluateGates(healthyCtx({ bookAgeMs: 20_000, bookSource: 'stream' }))
+    expect(v.blockedBy).toBe('staleness')
+    expect(v.reason).toMatch(/feed silent for 20\.0s/)
+  })
+
+  it('trips before the feed watchdog tears the connection down', () => {
+    // If this ever inverted, every book would desync before trading was blocked —
+    // the gate would only ever fire after the damage was already visible elsewhere.
+    expect(gates.RISK_LIMITS.maxFeedSilenceMs).toBeLessThan(35_000)
+    // And above the 10s ping interval, or a normal quiet stretch reads as a fault.
+    expect(gates.RISK_LIMITS.maxFeedSilenceMs).toBeGreaterThan(10_000)
+  })
+
+  it('defaults an unspecified source to the stricter polled limit', () => {
+    // A new caller that forgets `bookSource` must get the conservative gate. The
+    // opposite default would silently widen a risk limit on every future call site.
+    const v = gates.evaluateGates(healthyCtx({ bookAgeMs: 5_000, bookSource: undefined }))
+    expect(v.blockedBy).toBe('staleness')
+    expect(gates.RISK_LIMITS.maxBookAgeMs).toBeLessThan(gates.RISK_LIMITS.maxFeedSilenceMs)
+  })
+
   it('blocks a live match when the score feed goes stale', () => {
     const v = gates.evaluateGates(healthyCtx({ eventStateAgeMs: 45_000 }))
+    expect(v.blockedBy).toBe('staleness')
+    expect(v.reason).toMatch(/blind to the match/)
+  })
+
+  it('blocks a live match on a stale score even when the book is streamed', () => {
+    // The two halves of this gate are independent: a healthy socket says nothing
+    // about whether we can still see the scoreboard.
+    const v = gates.evaluateGates(healthyCtx({
+      bookAgeMs: 300, bookSource: 'stream', eventStateAgeMs: 45_000,
+    }))
     expect(v.blockedBy).toBe('staleness')
     expect(v.reason).toMatch(/blind to the match/)
   })

@@ -60,8 +60,22 @@ export const RISK_LIMITS = {
   /** Minimum stored snapshots before rate-of-change is trusted. */
   minSnapshots: envNum('RISK_MIN_SNAPSHOTS', 20),
 
-  /** Orderbook data older than this is stale. */
+  /** A POLLED orderbook older than this is stale — it may have moved silently. */
   maxBookAgeMs: envNum('RISK_MAX_BOOK_AGE_MS', 2_000),
+  /**
+   * Silence on a STREAMED book's socket older than this is stale, ms.
+   *
+   * A separate limit rather than a looser value for the same one, because it answers
+   * a different question. A polled book goes out of date on its own and 2s is how
+   * long we tolerate not knowing. A synced delta stream cannot go out of date
+   * silently — we hold every delta the venue sent — so what has to be proven is that
+   * the SOCKET is alive, and the feed proves that with a PING every 10s.
+   *
+   * 15s: above the 10s ping interval so a normal quiet stretch passes, below the
+   * feed's own 35s silence watchdog so this trips first and blocks trading before the
+   * connection is torn down and every book desyncs.
+   */
+  maxFeedSilenceMs: envNum('RISK_MAX_FEED_SILENCE_MS', 15_000),
   /** Live-sports event state older than this is stale. */
   maxEventStateAgeMs: envNum('RISK_MAX_EVENT_STATE_AGE_MS', 30_000),
 } as const
@@ -98,8 +112,22 @@ export interface GateContext {
   windowNotionalUsd: number
   /** Stored snapshot count backing any rate-of-change term. */
   snapshotCount: number
-  /** Age of the orderbook data, ms. */
+  /**
+   * Age of the orderbook data, ms — what `bookSource` says it is.
+   *
+   * For `'poll'`, time since the fetch returned. For `'stream'`, time since the last
+   * frame on the socket (`BookReading.feedAgeMs`), NOT time since this token last
+   * moved: on a synced stream those are different quantities and only the first one
+   * bounds how wrong our copy could be.
+   */
   bookAgeMs: number
+  /**
+   * How the book was obtained. Defaults to `'poll'`, the stricter reading.
+   *
+   * Optional so existing callers keep the tighter limit by omission — a new caller
+   * that forgets this field gets the conservative gate, not the loose one.
+   */
+  bookSource?: 'poll' | 'stream'
   /** Age of live event state, ms. Undefined when the market is not a live event. */
   eventStateAgeMs?: number
   /** Current notional already held in this market, USD. */
@@ -264,12 +292,21 @@ function gateSampleSize(ctx: GateContext): GateResult {
 }
 
 function gateStaleness(ctx: GateContext): GateResult {
-  if (ctx.bookAgeMs > RISK_LIMITS.maxBookAgeMs) {
+  // Two limits, because a polled book and a streamed one fail in different ways.
+  // A poll goes out of date on its own the moment it returns; a synced stream holds
+  // every delta the venue sent, so the only way it can be wrong is if the socket
+  // died — which is why the streamed number is socket silence, not book silence.
+  const streamed = ctx.bookSource === 'stream'
+  const limit = streamed ? RISK_LIMITS.maxFeedSilenceMs : RISK_LIMITS.maxBookAgeMs
+  const what = streamed ? 'feed silent for' : 'orderbook is'
+  const suffix = streamed ? '' : ' stale'
+
+  if (ctx.bookAgeMs > limit) {
     return {
       gate: 'staleness',
       pass: false,
-      reason: `orderbook is ${(ctx.bookAgeMs / 1000).toFixed(1)}s stale ` +
-              `(max ${(RISK_LIMITS.maxBookAgeMs / 1000).toFixed(1)}s)`,
+      reason: `${what} ${(ctx.bookAgeMs / 1000).toFixed(1)}s${suffix} ` +
+              `(max ${(limit / 1000).toFixed(1)}s)`,
     }
   }
   if (ctx.eventStateAgeMs != null && ctx.eventStateAgeMs > RISK_LIMITS.maxEventStateAgeMs) {
@@ -282,7 +319,13 @@ function gateStaleness(ctx: GateContext): GateResult {
               `(max ${(RISK_LIMITS.maxEventStateAgeMs / 1000).toFixed(0)}s) — blind to the match`,
     }
   }
-  return { gate: 'staleness', pass: true, reason: `book ${(ctx.bookAgeMs / 1000).toFixed(1)}s old` }
+  return {
+    gate: 'staleness',
+    pass: true,
+    reason: streamed
+      ? `feed alive, last frame ${(ctx.bookAgeMs / 1000).toFixed(1)}s ago`
+      : `book ${(ctx.bookAgeMs / 1000).toFixed(1)}s old`,
+  }
 }
 
 function gateExposure(ctx: GateContext): GateResult {

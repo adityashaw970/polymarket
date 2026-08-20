@@ -175,10 +175,18 @@ interface Evaluation {
   hysteresis: HysteresisState
   gates: GateVerdict
   at: number
-  /** Age of the book this was computed from, ms. */
+  /** Age of the book this was computed from, ms — since THIS token last moved. */
   bookAgeMs: number
   /** Venue quiescence of that book, ms. */
   bookQuiescenceMs: number
+  /**
+   * Socket silence at the time of the evaluation, ms — what the staleness gate saw.
+   *
+   * Stored alongside `bookAgeMs` rather than instead of it: the two differ by however
+   * long this token sat still, and a stored row that carries only one of them cannot
+   * distinguish "the gate passed a quiet market" from "the gate passed a stale one".
+   */
+  feedAgeMs: number
 }
 
 interface TokenState {
@@ -391,10 +399,14 @@ export class SignalRunner extends EventEmitter {
       tradeCount: signal.tradeCount,
       windowNotionalUsd: signal.windowNotionalUsd,
       snapshotCount: signal.snapshotCount,
-      // The age of OUR copy of the streamed book, which is what the staleness gate
-      // asks about. Typically a few hundred ms here rather than the poll path's
-      // whole-request latency.
-      bookAgeMs: reading.ageMs,
+      // Socket silence, NOT this token's silence. `reading.ageMs` is how long since
+      // this particular book moved, and on a synced stream a book that has not moved
+      // is a calm market whose copy we hold exactly — it grows during precisely the
+      // stretches when our copy is most reliable. Feeding it to the 2s polled-book
+      // limit blocked 32% of evaluations on a live market and made the blocking gate
+      // flap between `staleness` and `tradeability` 338 times in 888 rows.
+      bookAgeMs: reading.feedAgeMs,
+      bookSource: 'stream',
     }, { all: true })
 
     const evaluation: Evaluation = {
@@ -404,6 +416,7 @@ export class SignalRunner extends EventEmitter {
       at: now,
       bookAgeMs: reading.ageMs,
       bookQuiescenceMs: reading.quiescenceMs,
+      feedAgeMs: reading.feedAgeMs,
     }
     st.last = evaluation
 
@@ -503,6 +516,9 @@ export class SignalRunner extends EventEmitter {
         by: 'runner',
         kept: reason,
         bookAgeMs: Math.round(ev.bookAgeMs),
+        // What the staleness gate actually compared. Without it a row showing
+        // `bookAgeMs: 47000` next to a passing staleness gate reads as a bug.
+        feedAgeMs: Math.round(ev.feedAgeMs),
       }),
     })
 

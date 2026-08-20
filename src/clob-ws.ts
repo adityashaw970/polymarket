@@ -92,6 +92,23 @@ export interface BookReading {
    * the two is what made the old dashboard call quiet markets stale.
    */
   quiescenceMs: number
+  /**
+   * Age of the last frame on the SOCKET, any token, ms — including PONGs.
+   *
+   * This, not `ageMs`, is the honest answer to "could our copy have gone out of
+   * date without us knowing". While the socket is alive and this book is in sync we
+   * hold every delta the venue sent for it, so silence on this token means the book
+   * did not move. `ageMs` grows during exactly the calm stretches when our copy is
+   * most reliable, and feeding it to a 2s staleness limit blocked 32% of evaluations
+   * on a live market for being quiet.
+   *
+   * What this does NOT prove: that our subscription for THIS token is still being
+   * served. A server-side drop of one asset while others keep streaming is
+   * indistinguishable from a calm market over this protocol, so it is disclosed as
+   * `quiescenceMs` rather than gated on — blocking on it would block every genuinely
+   * quiet market, which is most of them, most of the time.
+   */
+  feedAgeMs: number
   hash: string | null
   tickSize: number | null
   lastTradePrice: number | null
@@ -320,6 +337,11 @@ export class ClobMarketFeed extends EventEmitter {
       book: toOrderBook(b),
       ageMs: Math.max(0, now - b.localTs),
       quiescenceMs: Math.max(0, now - b.venueTs),
+      // Socket-wide, so a token that has simply not moved does not read as stale.
+      // `lastFrameAt` is set by every message including the PONG, so on a healthy
+      // connection this stays under the 10s ping interval no matter how calm the
+      // individual market is.
+      feedAgeMs: Math.max(0, now - this.lastFrameAt),
       hash: b.hash,
       tickSize: b.tickSize,
       lastTradePrice: b.lastTradePrice,
