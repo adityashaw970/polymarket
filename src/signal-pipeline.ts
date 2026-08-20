@@ -14,17 +14,39 @@
 //   2. PERSIST the book snapshot and the trades. Without this nothing downstream
 //      can compute a rate of change, which is what "imbalance went from -8% to
 //      -20% in 30 seconds" requires and what a stateless dashboard can never say.
-//   3. COMPUTE the signal from the stored history plus the live book.
+//      This is also the ONLY path that stores trades — the CLOB market stream
+//      carries no trader-attributed fills — so the whale term is exactly as fresh
+//      as the last poll.
+//   3. READ the signal from the stored history plus the live book.
 //   4. GATE it, so the UI shows the blocking reason rather than a score.
 //
 // Every step degrades rather than throws: a storage failure means "no history",
 // not a 500 on the dashboard.
+//
+// ── WHAT THIS DELIBERATELY NO LONGER DOES ───────────────────────────────────
+// It does not advance the hysteresis state machine, and it does not write a
+// signal row. Both moved to `src/signal-runner.ts`, and the move is the fix for a
+// measured bug rather than a tidy-up.
+//
+// Hysteresis needs 5 observations within 10s of each other. This function runs on
+// the request path, so its observations arrived 3-52s apart — median 21.1s, p90
+// 355s. Only 39.6% of gaps were inside the streak window, so ~60% of observations
+// RESET it, and across 512 stored rows the streak never once got past 0/5. The
+// composite had never fired, and the page rendered that as "WATCHING" rather than
+// as "this cannot arm".
+//
+// Keeping this as a second observer would be worse than useless: the runner sees
+// the delta-synced WebSocket book every second, this sees an HTTP book every
+// half-minute, and interleaving them makes "5 consecutive observations" a quorum
+// drawn from two different instruments. So there is one observer, and this path
+// reads its state.
 
 import { computeFairValue, computeTradeability } from './fair-value'
 import { computeFlowSignal, type FlowEngineSignal } from './engines/flow-engine'
-import { getHysteresisTracker, type HysteresisState } from './engines/hysteresis'
+import { DEFAULT_HYSTERESIS, type HysteresisState, type SignalDirection } from './engines/hysteresis'
 import { evaluateGates, type GateVerdict } from './risk/gates'
-import { recordSignal, recordTrades } from './store/db'
+import { getSignalRunner } from './signal-runner'
+import { recordTrades } from './store/db'
 import { writeSnapshot, resetSnapshotThrottle as resetWriter } from './store/snapshot-writer'
 import type { OrderBook, UserTrade } from './types'
 
@@ -99,10 +121,66 @@ export interface CostRung {
   reason?: string
 }
 
+/**
+ * Who advanced the state machine, and whether it can advance at all.
+ *
+ * Exists because `hysteresis` on its own cannot distinguish "0/5, the signal is
+ * weak" from "0/5, nothing is observing this token" — and those were the same
+ * rendering for the entire period the composite was unable to fire. A panel that
+ * shows a progress fraction has to be able to say which of the two it means.
+ */
+export interface EvaluationStatus {
+  /** `runner` — the 1s clock. `none` — nothing has observed this token yet. */
+  by: 'runner' | 'none'
+  /** Age of the observation `hysteresis` came from, ms. Null when there is none. */
+  ageMs: number | null
+  /**
+   * The runner's own score and direction at that observation.
+   *
+   * Carried separately from `signal` on purpose: `signal` is computed here, from
+   * the HTTP book, and the streak was fed by the runner's WebSocket book. They are
+   * usually within a point of each other, and when they are not, the number that
+   * explains the progress fraction is this one.
+   */
+  score: number | null
+  direction: SignalDirection | null
+  /** Observations the runner has made for this token in the current lease. */
+  observations: number
+  /** Whether the observation cadence is inside the streak window. Null when unmeasured. */
+  streakable: boolean | null
+  /**
+   * Measured p90 gap between observations, ms. Null below two observations.
+   *
+   * Carried so the panel can say "355s apart against a 10s window" rather than
+   * "cannot arm". The bug this reports was invisible for 512 signals; a verdict with
+   * no number behind it is how it stays invisible.
+   */
+  p90GapMs: number | null
+  /**
+   * Gap that breaks a streak, ms — what `p90GapMs` has to beat.
+   *
+   * Deliberately NOT called `maxGapMs`: `RunnerTokenStatus.maxGapMs` is the largest
+   * gap OBSERVED, and confusing the measurement with the threshold is a mistake that
+   * reads plausibly in both directions.
+   */
+  streakWindowMs: number
+  /** Why there is no live evaluation, when there is none. Null when healthy. */
+  reason: string | null
+}
+
 export interface TokenSignal {
   tokenId: string
   signal: FlowEngineSignal
+  /**
+   * State machine reading, from the runner. Never advanced here — see the header.
+   *
+   * Synthesized as an explicitly-unevaluated FLAT state when the runner has no
+   * observation for this token, rather than defaulted to a fresh 0/5, so the two
+   * cannot render alike.
+   */
   hysteresis: HysteresisState
+  /** Where `hysteresis` came from, and whether it can ever arm. */
+  evaluation: EvaluationStatus
   gates: GateVerdict
   /** Real cost to trade at several sizes, versus fair value. */
   costLadder: CostRung[]
@@ -119,6 +197,63 @@ export interface TokenSignal {
    * a quiet market from a dead one, and is deliberately kept out of the gates.
    */
   bookQuiescenceMs: number | null
+}
+
+/** The reading a token gets when nothing has evaluated it. */
+const NOT_EVALUATED: HysteresisState = {
+  direction: 'FLAT',
+  consecutive: 0,
+  active: false,
+  activeSince: null,
+  progress: '0/0',
+  transition: 'none',
+  reason: 'not being evaluated — no observation from the signal runner',
+}
+
+/**
+ * Read the runner's state for this token without advancing it.
+ *
+ * The `progress: '0/0'` above is deliberate and not cosmetic: a real streak always
+ * has the configured denominator, so `0/0` is unmistakably "nobody counted" rather
+ * than "counted to zero".
+ */
+function readEvaluation(tokenId: string, now: number): { hysteresis: HysteresisState; evaluation: EvaluationStatus } {
+  const runner = getSignalRunner()
+  const st = runner.tokenStatus(tokenId, now)
+  const last = runner.peek(tokenId)
+
+  if (!last) {
+    return {
+      hysteresis: NOT_EVALUATED,
+      evaluation: {
+        by: 'none',
+        ageMs: null,
+        score: null,
+        direction: null,
+        observations: 0,
+        streakable: null,
+        p90GapMs: null,
+        streakWindowMs: DEFAULT_HYSTERESIS.maxGapMs,
+        reason: st?.lastSkipReason
+          ?? (runner.running ? 'no observation for this token yet' : 'signal runner is not running'),
+      },
+    }
+  }
+
+  return {
+    hysteresis: last.hysteresis,
+    evaluation: {
+      by: 'runner',
+      ageMs: Math.max(0, now - last.at),
+      score: last.signal.score,
+      direction: last.signal.direction,
+      observations: st?.observations ?? 0,
+      streakable: st?.streakable ?? null,
+      p90GapMs: st?.p90GapMs ?? null,
+      streakWindowMs: DEFAULT_HYSTERESIS.maxGapMs,
+      reason: st?.lastSkipReason ?? null,
+    },
+  }
 }
 
 /**
@@ -174,7 +309,9 @@ export function processToken(
     now,
   })
 
-  const hysteresis = getHysteresisTracker().update(tokenId, signal.direction, signal.score, now)
+  // Read, never advance. The runner owns the streak; see the header for the
+  // measurement that made a second observer worse than no second observer.
+  const { hysteresis, evaluation } = readEvaluation(tokenId, now)
 
   // --- 4. Gate ------------------------------------------------------------
   // `all: true` so the panel can render the full checklist rather than only the
@@ -192,34 +329,10 @@ export function processToken(
     bookAgeMs: opts.bookAgeMs ?? 0,
   }, { all: true })
 
-  // Persist the signal whether or not it can trade. This row is the record the
-  // calibration backtest reads later, so it carries the full term breakdown and
-  // gate verdict — enough to answer "what did the engine see, and why did it not
-  // fire" months from now without re-deriving anything.
-  recordSignal({
-    tokenId,
-    ts: now,
-    direction: signal.direction,
-    score: signal.score,
-    regime: signal.regime,
-    engine: 'flow',
-    // Nothing has been sent at this point; the executor sets this when it acts.
-    acted: false,
-    gatesJson: JSON.stringify({
-      raw: Number(signal.raw.toFixed(4)),
-      fairValue: Number(signal.fairValue.fairValue.toFixed(4)),
-      expectedEdgeCents: signal.expectedEdgeCents,
-      roundTripCostCents: signal.roundTripCostCents,
-      illiquidityPenalty: Number(signal.illiquidityPenalty.toFixed(4)),
-      termsAvailable: signal.termsAvailable,
-      terms: signal.terms.map((t) => ({
-        n: t.name, v: Number(t.value.toFixed(4)), a: t.available,
-      })),
-      hysteresis: { active: hysteresis.active, progress: hysteresis.progress },
-      blockedBy: gates.blockedBy ?? null,
-      gates: gates.gates.map((g) => ({ g: g.gate, p: g.pass })),
-    }),
-  })
+  // No `recordSignal` here. The runner writes signal rows, on change, from the
+  // observations that actually fed the state machine. Writing one here too would
+  // put rows in the table that no streak was built from — the class of row that
+  // made 512 stored signals look like a working pipeline and grade as nothing.
 
   // --- Cost ladder --------------------------------------------------------
   const costLadder: CostRung[] = COST_LADDER_USD.map((sizeUsd) => {
@@ -239,6 +352,7 @@ export function processToken(
     tokenId,
     signal,
     hysteresis,
+    evaluation,
     gates,
     costLadder,
     dedupe,

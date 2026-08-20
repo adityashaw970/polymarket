@@ -300,20 +300,44 @@ describe('processToken output', () => {
     expect(r.dedupe.trades).toHaveLength(2)
   })
 
-  it('records every signal, fired or not, for later calibration', () => {
+  // This used to assert the opposite — that every poll stored a signal row "for
+  // later calibration". It did, and that was the bug: 512 rows accumulated from
+  // observations 21s apart, none of which any streak was ever built from, and the
+  // table looked like a working pipeline while grading as nothing. Signal rows are
+  // written by `src/signal-runner.ts` now, from the observations that actually fed
+  // the state machine, and a row written here would be a row with no streak behind
+  // it. See the module header for the measurement.
+  it('stores no signal row of its own', () => {
     const TOK = 'tok-recorded'
     pipeline.processToken(HEALTHY(TOK), [trade({ hashId: '0xsig' })], { now: NOW })
-    const recorded = store.getRecentSignals(10, TOK)
-    expect(recorded.length).toBeGreaterThanOrEqual(1)
+    expect(store.getRecentSignals(10, TOK)).toHaveLength(0)
+  })
 
-    const row = recorded[0]
-    expect(row.engine).toBe('flow')
-    expect(row.acted).toBe(false)
-    // The stored reasoning is complete enough to reconstruct the decision later.
-    const parsed = JSON.parse(row.gatesJson)
-    expect(Array.isArray(parsed.terms)).toBe(true)
-    expect(parsed.terms).toHaveLength(5)
-    expect(parsed.gates.length).toBeGreaterThan(4)
-    expect(parsed).toHaveProperty('blockedBy')
+  // Trades are the exception, and the asymmetry is deliberate: the CLOB market
+  // stream carries no trader-attributed fills, so this is the only path that can
+  // store them and the whale term is exactly as fresh as the last poll.
+  it('still stores the trades, because nothing else can', () => {
+    const TOK = 'tok-trades-only'
+    const r = pipeline.processToken(HEALTHY(TOK), [trade({ hashId: '0xt1' })], { now: NOW })
+    expect(r.newTrades).toBe(1)
+    expect(store.getTrades(TOK, 60_000)).toHaveLength(1)
+  })
+
+  it('reports an unevaluated token as unevaluated rather than as a weak signal', () => {
+    const r = pipeline.processToken(HEALTHY('tok-unevaluated'), [], { now: NOW })
+
+    expect(r.evaluation.by).toBe('none')
+    expect(r.evaluation.score).toBeNull()
+    expect(r.evaluation.observations).toBe(0)
+    expect(r.evaluation.streakable).toBeNull()
+    expect(r.evaluation.reason).toBeTruthy()
+
+    // `0/0`, not `0/5`. A real streak always carries the configured denominator, so
+    // this is unmistakably "nobody counted" rather than "counted to zero" — the two
+    // rendered identically for the entire period the composite could not arm.
+    expect(r.hysteresis.progress).toBe('0/0')
+    expect(r.hysteresis.active).toBe(false)
+    expect(r.hysteresis.transition).toBe('none')
+    expect(r.hysteresis.reason).toMatch(/not being evaluated/)
   })
 })

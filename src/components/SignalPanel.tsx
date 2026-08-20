@@ -18,9 +18,14 @@
 //   THE MISSING DATA     Terms with nothing behind them are drawn as absent, not as
 //                        zero. Five terms where two have data is a different claim
 //                        from five terms that all agree, and averaging hides that.
+//   THE OBSERVER         Whether anything is evaluating this token at all, and fast
+//                        enough for the streak to accumulate. A progress fraction is
+//                        a claim about a state machine, and "0/5, the signal is weak"
+//                        and "0/5, nothing is counting" rendered identically for the
+//                        entire period the composite was unable to fire once.
 
 import React from 'react'
-import type { TokenSignal } from '../signal-pipeline'
+import type { EvaluationStatus, TokenSignal } from '../signal-pipeline'
 import type { SignalTerm } from '../engines/flow-engine'
 import type { EventProbability } from '../event-state/provider'
 import type { MatchFailure } from '../event-state/map'
@@ -122,6 +127,131 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: 'go
     <div className="min-w-0">
       <div className="text-[9px] uppercase tracking-widest text-slate-500 truncate">{label}</div>
       <div className={`text-xs font-mono font-semibold ${c}`}>{value}</div>
+    </div>
+  )
+}
+
+// ============================================================================
+// The observer
+// ============================================================================
+// A progress fraction is a claim about a state machine, and it is worthless without
+// knowing whether the machine is being fed. Four different situations produced the
+// identical rendering "WATCHING · 0/5" for the whole period the composite had never
+// fired once:
+//
+//   the score is genuinely weak            — working as designed, keep watching
+//   nothing is observing this token         — the panel is showing a stale reading
+//   observations arrive too far apart       — 0/5 is the CEILING, not the progress
+//   the book is desynced                    — nothing can be scored at all
+//
+// Only the first is "keep watching". The other three are faults, and the third is
+// the one that hid for 512 signals: at a 21s median gap against a 10s window, ~60%
+// of observations reset the streak and five consecutive ones was a ~2% event. So the
+// verdict names which of the four it is and shows the measured cadence next to the
+// threshold it has to beat.
+
+export type EvaluationTone = 'healthy' | 'unobserved' | 'too-slow' | 'blind'
+
+export interface EvaluationVerdict {
+  tone: EvaluationTone
+  label: string
+  line: string
+  /** True when the progress fraction below is a ceiling rather than a reading. */
+  progressIsMeaningless: boolean
+}
+
+/**
+ * What to say about the thing feeding the state machine.
+ *
+ * Pure and exported so the four branches are asserted rather than eyeballed — the
+ * same reason `recordingVerdict` is. Collapsing any two of them back together during
+ * a later cleanup would restore the exact ambiguity that let this bug live.
+ */
+export function evaluationVerdict(ev: EvaluationStatus): EvaluationVerdict {
+  const windowS = (ev.streakWindowMs / 1_000).toFixed(0)
+
+  if (ev.by === 'none') {
+    return {
+      tone: 'unobserved',
+      label: 'not evaluated',
+      line: ev.reason ?? 'no observation from the signal runner',
+      // The fraction is not 0/5 in this case, it is 0/0, and that is on purpose.
+      progressIsMeaningless: true,
+    }
+  }
+
+  // A skip reason on a token that HAS been observed means the most recent tick
+  // produced nothing — a desync, or a book the feed has not resynced yet. The
+  // reading below it is real but frozen, which is worse than absent if unlabelled.
+  if (ev.reason) {
+    return {
+      tone: 'blind',
+      label: 'stalled',
+      line: `${ev.reason} — the reading below is the last good one, ${fmtMs(ev.ageMs)} old`,
+      progressIsMeaningless: false,
+    }
+  }
+
+  if (ev.streakable === false) {
+    return {
+      tone: 'too-slow',
+      label: 'cannot arm',
+      line:
+        `observations are ${fmtMs(ev.p90GapMs)} apart at the 90th percentile, against a ${windowS}s ` +
+        `streak window — most of them reset the streak, so the fraction below is a ceiling, not progress`,
+      progressIsMeaningless: true,
+    }
+  }
+
+  if (ev.streakable == null) {
+    return {
+      tone: 'healthy',
+      label: 'starting up',
+      line:
+        `${ev.observations} observation${ev.observations === 1 ? '' : 's'} so far — not enough to measure ` +
+        'the cadence yet, which is not the same as measuring it and finding it too slow',
+      progressIsMeaningless: false,
+    }
+  }
+
+  return {
+    tone: 'healthy',
+    label: 'evaluating',
+    line:
+      `${ev.observations} observations, ${fmtMs(ev.p90GapMs)} apart at p90 — inside the ${windowS}s ` +
+      `streak window, so a streak can accumulate`,
+    progressIsMeaningless: false,
+  }
+}
+
+const EVAL_TONE: Record<EvaluationTone, { box: string; text: string }> = {
+  healthy: { box: 'border-white/8 bg-black/25', text: 'text-slate-400' },
+  unobserved: { box: 'border-slate-400/25 bg-slate-400/8', text: 'text-slate-300' },
+  'too-slow': { box: 'border-rose-400/30 bg-rose-400/8', text: 'text-rose-300' },
+  blind: { box: 'border-amber-400/25 bg-amber-400/8', text: 'text-amber-300' },
+}
+
+function EvaluationBlock({ evaluation: ev }: { evaluation: EvaluationStatus }) {
+  const v = evaluationVerdict(ev)
+  const tone = EVAL_TONE[v.tone]
+
+  return (
+    <div className={`rounded-lg border px-3 py-2 ${tone.box}`}>
+      <div className="flex items-center justify-between text-[10px] uppercase tracking-widest font-bold">
+        <span className="text-slate-500">Observer</span>
+        <span className={tone.text}>{v.label}</span>
+      </div>
+      <div className="mt-1 text-[10px] leading-snug text-slate-500">{v.line}</div>
+
+      {/* The runner's OWN score, when it differs from the one above.
+          They are computed from different books — this panel's from the HTTP poll,
+          the streak's from the WebSocket stream — and when they disagree, the number
+          that explains the progress fraction is the runner's. */}
+      {ev.score != null && (
+        <div className="mt-1 text-[10px] font-mono text-slate-500">
+          streak fed by {ev.direction} {fmt(ev.score, 1)} at {fmtMs(ev.ageMs)} ago
+        </div>
+      )}
     </div>
   )
 }
@@ -275,16 +405,37 @@ export function SignalPanel({
 
   const s = ts.signal
   const dir = DIRECTION_STYLE[s.direction] ?? DIRECTION_STYLE.FLAT
+  const ev = evaluationVerdict(ts.evaluation)
+
+  // An armed streak proves the observer works — five consecutive in-window
+  // observations is exactly what `streakable` is a prediction about, and a
+  // measurement beats a prediction. So an observer complaint is only allowed to
+  // speak when the streak is NOT armed, which is also the only case where it is
+  // explaining a silence.
+  const observerFaultMatters = ev.progressIsMeaningless && !ts.hysteresis.active
   const tradeable = ts.gates.pass && ts.hysteresis.active
 
   // Priority of what to shout. A blocked gate outranks a confirmed streak, and an
   // unconfirmed streak outranks a high score, because acting on either would lose
   // money in exactly the way the debounce and the gates exist to prevent.
-  const headline = !ts.gates.pass
-    ? { label: 'BLOCKED', tone: 'text-rose-300', detail: `${ts.gates.blockedBy}: ${ts.gates.reason}` }
-    : !ts.hysteresis.active
-      ? { label: 'WATCHING', tone: 'text-amber-300', detail: ts.hysteresis.reason }
-      : { label: `ACT — ${s.direction}`, tone: dir.text, detail: ts.hysteresis.reason }
+  //
+  // The observer sits above the gates, and the ordering is deliberate: a blocked
+  // gate is a fact about the market that resolves itself when the market changes,
+  // while a streak that cannot accumulate is a fault in the instrument that no
+  // amount of waiting fixes. Reporting the market condition while the instrument is
+  // broken is how 512 consecutive dead signals rendered as "WATCHING". Nothing is
+  // hidden by this: the full gate checklist renders below either way.
+  const headline = observerFaultMatters
+    ? {
+        label: ev.tone === 'unobserved' ? 'NOT EVALUATED' : 'CANNOT ARM',
+        tone: ev.tone === 'unobserved' ? 'text-slate-300' : 'text-rose-300',
+        detail: ev.line,
+      }
+    : !ts.gates.pass
+      ? { label: 'BLOCKED', tone: 'text-rose-300', detail: `${ts.gates.blockedBy}: ${ts.gates.reason}` }
+      : !ts.hysteresis.active
+        ? { label: 'WATCHING', tone: 'text-amber-300', detail: ts.hysteresis.reason }
+        : { label: `ACT — ${s.direction}`, tone: dir.text, detail: ts.hysteresis.reason }
 
   const edgeClearsCost =
     s.expectedEdgeCents > 0 && s.roundTripCostCents != null && s.expectedEdgeCents > s.roundTripCostCents
@@ -311,12 +462,30 @@ export function SignalPanel({
             <span className={`text-[9px] px-1.5 py-0.5 rounded-md border font-bold tracking-wider ${REGIME_STYLE[s.regime] ?? REGIME_STYLE.QUIET}`}>
               {s.regime}
             </span>
-            <span className="text-[9px] font-mono text-slate-500">
-              {ts.hysteresis.progress} · {s.direction}
+            {/* The fraction, and WHOSE direction it is.
+                It used to read `progress · s.direction`, pairing the runner's streak
+                with the direction computed here from the HTTP book — a consensus
+                between two instruments that were never compared. When the observer
+                says the fraction is a ceiling rather than progress, it is struck
+                through: "0/5" that can never reach 5/5 is not a small number, it is
+                not a number. */}
+            <span
+              className={`text-[9px] font-mono ${observerFaultMatters ? 'text-slate-600 line-through' : 'text-slate-500'}`}
+              title={ev.line}
+            >
+              {ts.hysteresis.progress}
+              {ts.evaluation.direction != null && <> · {ts.evaluation.direction}</>}
             </span>
           </div>
         </div>
       </div>
+
+      {/* ── The observer ──────────────────────────────────────────────────────
+          Directly under the verdict, because it is what decides whether the
+          verdict's progress fraction is a reading or a ceiling. Above the
+          UNCALIBRATED banner and the track record: those two are about whether the
+          signal is any good, and this one is about whether it is running at all. */}
+      <EvaluationBlock evaluation={ts.evaluation} />
 
       {/* ── Uncalibrated warning ──────────────────────────────────────────── */}
       {s.calibrationWarning && (

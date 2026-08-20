@@ -3,6 +3,7 @@ import { polymarketAPI } from '../../polymarket-api'
 import { computeOrderBookAnalytics, createOrderBookSnapshot } from '@/orderbook-analytics'
 import { processToken, type TokenSignal } from '@/signal-pipeline'
 import { getBookRecorder, type RecorderStatus } from '@/book-recorder'
+import { getSignalRunner, type RunnerStatus } from '@/signal-runner'
 import { TRACK_RECORD_DEFAULTS } from '@/track-record'
 import { getEventProbability } from '@/event-state/provider'
 import type { EventProbability } from '@/event-state/provider'
@@ -104,6 +105,18 @@ export interface LiveOrderbookResponse {
    * Never served from cache — the recorder's own clock is the point.
    */
   recording: RecorderStatus
+  /**
+   * Whether the state machine is being fed, and fast enough to arm.
+   *
+   * The companion to `recording`, and needed for the same reason: a dense snapshot
+   * series with nothing evaluating against it produces a page full of scores and a
+   * signal that can never fire. `overall.breakRate` is the number — it was ~0.6 on
+   * the request path, meaning three in five observations reset the streak, and 512
+   * consecutive stored signals never got past 0/5.
+   *
+   * Never served from cache, for the same reason as `recording`.
+   */
+  evaluation: RunnerStatus
   tip: string
 }
 
@@ -222,6 +235,19 @@ function recordingStatus(): RecorderStatus {
   return getBookRecorder().status(TRACK_RECORD_DEFAULTS.toleranceMs)
 }
 
+/**
+ * Begin recording AND evaluating the given tokens.
+ *
+ * The two always start together, and the pairing is deliberate: recording without
+ * evaluation gives a series nothing reads, and evaluation without recording scores
+ * books it can never grade against. Both are cheap and idempotent, so this is safe
+ * on the cached path as well as the cold one.
+ */
+function startWatching(tokenIds: string[]): void {
+  getBookRecorder().renew(tokenIds)
+  getSignalRunner().start()
+}
+
 /** Analyze a single token — wraps everything in try/catch to never throw. */
 async function analyzeToken(
   tokenId: string,
@@ -329,6 +355,12 @@ async function analyzeToken(
     // a number and it should not be traded on".
     const eventImpliedProb =
       eventState && 'prob' in eventState && eventState.actionable ? eventState.prob : null
+
+    // Hand it to the runner too, which evaluates at 1s and has no way to find a
+    // fixture on its own — locating one needs the market's question and slug, which
+    // only this path carries. `null` is pushed as readily as a number: it means the
+    // divergence term stays unavailable, which is a fact worth keeping fresh.
+    getSignalRunner().setContext(tokenId, eventImpliedProb)
 
     // Persist, then score, then gate. This is also where the trade list gets
     // deduped, so the signal never sees the same match twice under two names.
@@ -477,12 +509,15 @@ export default async function handler(
     // Renew here too. Leases outlive this 1s cache many times over, so the renewal
     // is nearly always a no-op — but a dashboard whose every poll hit cache would
     // otherwise let recording lapse on the one market being watched.
-    const recorder = getBookRecorder()
-    recorder.renew(cached.markets.flatMap((m) => m.tokens.map((t) => t.tokenId)))
-    // Overwritten rather than served stale: this field reports whether recording is
-    // happening right now, and a cached copy of that claim is the same class of
-    // fiction as the 1s refresh ring it replaces.
-    return res.status(200).json(createSuccessResponse({ ...cached, recording: recordingStatus() }))
+    startWatching(cached.markets.flatMap((m) => m.tokens.map((t) => t.tokenId)))
+    // Overwritten rather than served stale: these fields report whether recording
+    // and evaluation are happening right now, and a cached copy of that claim is the
+    // same class of fiction as the 1s refresh ring it replaces.
+    return res.status(200).json(createSuccessResponse({
+      ...cached,
+      recording: recordingStatus(),
+      evaluation: getSignalRunner().status(),
+    }))
   }
 
   try {
@@ -511,11 +546,11 @@ export default async function handler(
       tokenIds.forEach((tokenId, idx) => tokenTasks.push({ market, tokenId, idx }))
     }
 
-    // Start recording BEFORE the analysis, not after. The per-token work below is
-    // what took 3–52s and made poll-driven snapshots useless; the recorder runs on
-    // the socket's clock, so every second spent here is a second it is already
-    // storing rows for.
-    getBookRecorder().renew(tokenTasks.map((t) => t.tokenId))
+    // Start recording and evaluating BEFORE the analysis, not after. The per-token
+    // work below is what took 3–52s and made poll-driven snapshots useless; both the
+    // recorder and the runner run on their own clocks, so every second spent here is
+    // a second they are already storing rows and building a streak for.
+    startWatching(tokenTasks.map((t) => t.tokenId))
 
     // Run with max 5 concurrent CLOB requests across all tokens
     const tokenResults = await pLimit(
@@ -605,6 +640,7 @@ export default async function handler(
         tokensClearingGates: allTokens.filter(t => t.signal?.gates.pass).length,
       },
       recording: recordingStatus(),
+      evaluation: getSignalRunner().status(),
       tip: hasLiveData
         ? `Live data for ${totalTokensAnalyzed} token(s). Each market's tokens[] has full analytics.`
         : `Event found but all ${markets.length} market(s) are closed — no live CLOB orderbooks available.`,
