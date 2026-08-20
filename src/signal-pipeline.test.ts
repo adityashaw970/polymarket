@@ -157,12 +157,27 @@ describe('snapshot persistence', () => {
     expect(series.length).toBeLessThanOrEqual(4)
   })
 
+  // The floor is 1s, not zero. The poll path could never fire faster than that,
+  // but the book recorder streaming the same token can fire six times a second,
+  // and both share this throttle — so the granularity of "immediately" is one
+  // second. What the test still pins is that a real change is not suppressed until
+  // the 5s heartbeat.
   it('writes immediately when the book actually changes', () => {
     pipeline.processToken(HEALTHY('tok-moving'), [], { now: NOW })
     const moved = book('tok-moving', [[0.51, 2_000], [0.50, 3_000]], [[0.54, 2_000], [0.55, 3_000]])
-    const r = pipeline.processToken(moved, [], { now: NOW + 200 })
+    const r = pipeline.processToken(moved, [], { now: NOW + 1_000 })
     expect(r.snapshotWritten).toBe(true)
     expect(store.getSnapshotSeries('tok-moving', 60_000)).toHaveLength(2)
+  })
+
+  // Two writers, one row. Without a shared throttle a token that is both polled
+  // and recorded gets two rows a second apart computed from different flow
+  // windows, and `snapshots.fair_value` ends up carrying two definitions.
+  it('suppresses a second writer inside the same second', () => {
+    const b = HEALTHY('tok-shared')
+    expect(pipeline.processToken(b, [], { now: NOW }).snapshotWritten).toBe(true)
+    expect(pipeline.processToken(b, [], { now: NOW + 200 }).snapshotWritten).toBe(false)
+    expect(store.getSnapshotSeries('tok-shared', 60_000)).toHaveLength(1)
   })
 })
 

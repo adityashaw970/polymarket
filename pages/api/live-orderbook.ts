@@ -2,6 +2,8 @@ import type { NextApiRequest, NextApiResponse } from 'next'
 import { polymarketAPI } from '../../polymarket-api'
 import { computeOrderBookAnalytics, createOrderBookSnapshot } from '@/orderbook-analytics'
 import { processToken, type TokenSignal } from '@/signal-pipeline'
+import { getBookRecorder, type RecorderStatus } from '@/book-recorder'
+import { TRACK_RECORD_DEFAULTS } from '@/track-record'
 import { getEventProbability } from '@/event-state/provider'
 import type { EventProbability } from '@/event-state/provider'
 import type { MatchFailure } from '@/event-state/map'
@@ -90,6 +92,18 @@ export interface LiveOrderbookResponse {
     /** Tokens whose signal currently clears every risk gate. */
     tokensClearingGates: number
   }
+  /**
+   * Whether the snapshot series is actually being recorded, and at what cadence.
+   *
+   * Here rather than in a separate endpoint because the failure it reports is the
+   * one that made every signal on this page unfalsifiable: a 20.9s median snapshot
+   * gap against a 20s pairing tolerance meant nothing could ever be scored, and it
+   * stayed invisible for exactly as long as nothing measured it. `overall.scoreable
+   * Tokens` is the answer to "can any of this be graded later".
+   *
+   * Never served from cache — the recorder's own clock is the point.
+   */
+  recording: RecorderStatus
   tip: string
 }
 
@@ -194,6 +208,18 @@ function bookQuiescenceMs(book: OrderBook, receivedAt: number): number | null {
   // clock is unusable here — say so rather than reporting a fabricated number.
   if (age < -5_000 || age > 24 * 60 * 60 * 1_000) return null
   return Math.max(0, age)
+}
+
+/**
+ * Recording health, measured against the tolerance the track record will use.
+ *
+ * The tolerance is not a free parameter here. Pairing a signal to its outcome fails
+ * on the snapshot gap it happens to land in, so "is the cadence good enough" only
+ * has an answer relative to the tolerance that will judge it — and asking it any
+ * other way is how a 20.9s median passed for fine against a 20s tolerance.
+ */
+function recordingStatus(): RecorderStatus {
+  return getBookRecorder().status(TRACK_RECORD_DEFAULTS.toleranceMs)
 }
 
 /** Analyze a single token — wraps everything in try/catch to never throw. */
@@ -448,7 +474,15 @@ export default async function handler(
   const cacheKey = `live-ob:${slug}:m${maxMarkets}`
   const cached = cache.get<LiveOrderbookResponse>(cacheKey)
   if (cached) {
-    return res.status(200).json(createSuccessResponse(cached))
+    // Renew here too. Leases outlive this 1s cache many times over, so the renewal
+    // is nearly always a no-op — but a dashboard whose every poll hit cache would
+    // otherwise let recording lapse on the one market being watched.
+    const recorder = getBookRecorder()
+    recorder.renew(cached.markets.flatMap((m) => m.tokens.map((t) => t.tokenId)))
+    // Overwritten rather than served stale: this field reports whether recording is
+    // happening right now, and a cached copy of that claim is the same class of
+    // fiction as the 1s refresh ring it replaces.
+    return res.status(200).json(createSuccessResponse({ ...cached, recording: recordingStatus() }))
   }
 
   try {
@@ -476,6 +510,12 @@ export default async function handler(
       const tokenIds = (market.clobTokenIds ?? []).slice(0, 4)
       tokenIds.forEach((tokenId, idx) => tokenTasks.push({ market, tokenId, idx }))
     }
+
+    // Start recording BEFORE the analysis, not after. The per-token work below is
+    // what took 3–52s and made poll-driven snapshots useless; the recorder runs on
+    // the socket's clock, so every second spent here is a second it is already
+    // storing rows for.
+    getBookRecorder().renew(tokenTasks.map((t) => t.tokenId))
 
     // Run with max 5 concurrent CLOB requests across all tokens
     const tokenResults = await pLimit(
@@ -564,6 +604,7 @@ export default async function handler(
         eventAvgVolatilityForecast: avgOf(a => a.volatilityForecast),
         tokensClearingGates: allTokens.filter(t => t.signal?.gates.pass).length,
       },
+      recording: recordingStatus(),
       tip: hasLiveData
         ? `Live data for ${totalTokensAnalyzed} token(s). Each market's tokens[] has full analytics.`
         : `Event found but all ${markets.length} market(s) are closed — no live CLOB orderbooks available.`,

@@ -12,6 +12,7 @@
 // floor it displays.
 
 import { getRecentSignals, getSnapshotSeries, type SnapshotRow } from './store/db'
+import { MIN_WRITE_INTERVAL_MS } from './store/snapshot-writer'
 import {
   TRACK_RECORD_DEFAULTS,
   groupIntoEpisodes,
@@ -30,6 +31,22 @@ import {
  * page as the signal having gotten worse.
  */
 const MAX_SNAPSHOTS_PER_TOKEN = 200_000
+
+/**
+ * The longest lookback this cap can actually serve, given the write rate.
+ *
+ * DERIVED, not chosen. The recorder floors snapshot gaps at
+ * `MIN_WRITE_INTERVAL_MS`, so the cap converts directly into a span of history:
+ * 200k rows at one per second is about 55 hours. A caller asking for seven days
+ * would get the most recent 55 hours and no indication that the rest was dropped —
+ * and a track record silently computed over a quarter of the requested window is
+ * the same failure as the one this whole module exists to expose.
+ *
+ * Tying it to the write interval rather than hardcoding a number means lowering the
+ * interval by env narrows the servable window automatically, instead of turning a
+ * once-correct constant into a quiet lie.
+ */
+export const SERVABLE_LOOKBACK_MS = MAX_SNAPSHOTS_PER_TOKEN * MIN_WRITE_INTERVAL_MS
 
 const DEFAULT_LOOKBACK_MS = 24 * 60 * 60 * 1000
 const DEFAULT_SIGNAL_LIMIT = 20_000

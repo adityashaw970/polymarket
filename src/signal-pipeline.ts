@@ -24,33 +24,12 @@ import { computeFairValue, computeTradeability } from './fair-value'
 import { computeFlowSignal, type FlowEngineSignal } from './engines/flow-engine'
 import { getHysteresisTracker, type HysteresisState } from './engines/hysteresis'
 import { evaluateGates, type GateVerdict } from './risk/gates'
-import { recordSnapshot, recordSignal, recordTrades } from './store/db'
+import { recordSignal, recordTrades } from './store/db'
+import { writeSnapshot, resetSnapshotThrottle as resetWriter } from './store/snapshot-writer'
 import type { OrderBook, UserTrade } from './types'
-
-function envNum(key: string, fallback: number): number {
-  const raw = process.env[key]
-  if (raw == null || raw === '') return fallback
-  const n = Number(raw)
-  return Number.isFinite(n) ? n : fallback
-}
-
-/**
- * Heartbeat floor for snapshot writes.
- *
- * The dashboard polls every second. Writing an identical row every second
- * inflates the stored sample count without adding information, and a sample count
- * that grows while nothing changes is exactly the kind of fake confidence the risk
- * gates exist to prevent. So a snapshot is written when the book actually changed,
- * or when this long has passed — a static book still leaves a trail, at an honest
- * rate.
- */
-const SNAPSHOT_HEARTBEAT_MS = envNum('SNAPSHOT_HEARTBEAT_MS', 5_000)
 
 /** Probe sizes the UI shows a real cost for, replacing the old slippage table. */
 const COST_LADDER_USD = [100, 500, 1_000, 5_000]
-
-interface LastWrite { hash: string; ts: number }
-const lastWrites = new Map<string, LastWrite>()
 
 export interface DedupeResult {
   trades: UserTrade[]
@@ -167,27 +146,10 @@ export function processToken(
   // --- 2. Persist ---------------------------------------------------------
   const fv = computeFairValue(book, trades, now)
 
-  let snapshotWritten = false
-  const last = lastWrites.get(tokenId)
-  const changed = last?.hash !== fv.bookHash
-  const stale = !last || now - last.ts >= SNAPSHOT_HEARTBEAT_MS
-  if (changed || stale) {
-    snapshotWritten = recordSnapshot({
-      tokenId,
-      ts: now,
-      mid: fv.midpoint,
-      fairValue: fv.fairValue,
-      microPrice: fv.microPrice,
-      imbTop10: fv.imbalanceTop10,
-      bidUsd10: fv.bidUsd10,
-      askUsd10: fv.askUsd10,
-      spread: fv.spread,
-      bestBid: fv.bestBid,
-      bestAsk: fv.bestAsk,
-      bookHash: fv.bookHash,
-    })
-    if (snapshotWritten) lastWrites.set(tokenId, { hash: fv.bookHash, ts: now })
-  }
+  // The throttle is shared with the book recorder, so a token being recorded over
+  // the WebSocket already has this second covered and this call skips rather than
+  // writing a second row from a slightly different flow window.
+  const snapshotWritten = writeSnapshot(fv, 'poll', now) === 'written'
 
   // `hash_id` is the primary key, so re-polling the same window is idempotent and
   // the return value is the count of genuinely new trades.
@@ -286,7 +248,13 @@ export function processToken(
   }
 }
 
-/** Test hook — clears the per-token snapshot-throttle memory. */
+/**
+ * Test hook — clears the shared snapshot throttle.
+ *
+ * Re-exported rather than reimplemented: the throttle moved to the writer when the
+ * recorder became a second writer, and a test that reset a local copy would pass
+ * while the real throttle stayed warm.
+ */
 export function resetSnapshotThrottle(): void {
-  lastWrites.clear()
+  resetWriter()
 }

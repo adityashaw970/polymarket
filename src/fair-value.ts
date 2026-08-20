@@ -50,6 +50,16 @@ export const DEPTH_LEVELS = 10
 /** Half-life of the signed-flow EWMA. */
 export const FLOW_HALFLIFE_MS = 60_000
 
+/**
+ * How far back a caller must read trades to reproduce `computeFlowImbalance`.
+ *
+ * Derived from the half-life rather than picked: past eight half-lives a trade's
+ * weight is under 0.4%, and `computeFlowImbalance` drops it outright. Exported so
+ * the recorder's store query and the decay cutoff cannot drift apart — a shorter
+ * read would silently compute a different fair value from the same trades.
+ */
+export const FLOW_LOOKBACK_MS = FLOW_HALFLIFE_MS * 8
+
 /** How far flow is allowed to move fair value, as a fraction of the half-spread. */
 export const FLOW_TILT_K = 0.5
 
@@ -147,6 +157,16 @@ export function computeMicroPrice(realBids: AnyLevel[], realAsks: AnyLevel[]): n
 }
 
 /**
+ * The minimum a trade has to look like for flow purposes.
+ *
+ * Named because two callers now supply it from different sources — the poll path
+ * from live Data-API rows, the book recorder from stored rows — and fair value has
+ * to mean the same thing in both, or the snapshot column mixes two definitions and
+ * the track record measures the mixture rather than the signal.
+ */
+export interface FlowTrade { side: string; price: number; size: number; ts: number }
+
+/**
  * EWMA of signed trade notional, in [-1, 1].
  *
  * Exponential decay by trade age (half-life `FLOW_HALFLIFE_MS`) and weighting by
@@ -154,7 +174,7 @@ export function computeMicroPrice(realBids: AnyLevel[], realAsks: AnyLevel[]): n
  * of watching flow rather than trade count.
  */
 export function computeFlowImbalance(
-  trades: { side: string; price: number; size: number; ts: number }[],
+  trades: FlowTrade[],
   now = Date.now(),
   halfLifeMs = FLOW_HALFLIFE_MS,
 ): number {
@@ -177,7 +197,7 @@ export function computeFlowImbalance(
 }
 
 /** Normalize a `UserTrade` into the shape `computeFlowImbalance` expects. */
-export function toFlowTrades(trades: UserTrade[]): { side: string; price: number; size: number; ts: number }[] {
+export function toFlowTrades(trades: UserTrade[]): FlowTrade[] {
   return trades.map((t) => ({
     side: t.side ?? '',
     price: t.pricePerShare,
@@ -199,6 +219,22 @@ export function computeFairValue(
   recentTrades: UserTrade[] = [],
   now = Date.now(),
 ): FairValue {
+  return computeFairValueFromFlow(book, toFlowTrades(recentTrades), now)
+}
+
+/**
+ * Same computation, for callers whose trades are already in flow shape.
+ *
+ * Exists so the book recorder can price the streamed book from STORED trade rows
+ * without a round trip through `UserTrade`. Both paths land here, which is the
+ * point: `snapshots.fair_value` has exactly one definition no matter which writer
+ * produced the row.
+ */
+export function computeFairValueFromFlow(
+  book: OrderBook,
+  flowTrades: FlowTrade[] = [],
+  now = Date.now(),
+): FairValue {
   const rawBids = [...(book.bids ?? [])] as PriceLevel[]
   const rawAsks = [...(book.asks ?? [])] as PriceLevel[]
   const realBids = filterPhantomLevels(rawBids)
@@ -210,7 +246,7 @@ export function computeFairValue(
   const midpoint = (bestBid + bestAsk) / 2
   const microPrice = computeMicroPrice(realBids, realAsks)
 
-  const flowImbalance = computeFlowImbalance(toFlowTrades(recentTrades), now)
+  const flowImbalance = computeFlowImbalance(flowTrades, now)
   const tilt = FLOW_TILT_K * flowImbalance * (spread / 2)
   const fairValue = realBids.length && realAsks.length
     ? Math.min(bestAsk, Math.max(bestBid, microPrice + tilt))

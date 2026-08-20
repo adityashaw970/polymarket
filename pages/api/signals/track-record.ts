@@ -1,7 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
 
 import { isStoreReady, storeStats } from '@/store/db'
-import { buildTrackRecord } from '@/track-record-store'
+import { SERVABLE_LOOKBACK_MS, buildTrackRecord } from '@/track-record-store'
 import { TRACK_RECORD_DEFAULTS, type TrackRecord } from '@/track-record'
 import { createErrorResponse, createSuccessResponse } from '@/utils'
 
@@ -27,7 +27,17 @@ export const config = {
 }
 
 const DEFAULT_LOOKBACK_MS = 24 * 60 * 60 * 1000
-const MAX_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000
+
+/**
+ * The ceiling is what the store can serve, not what retention keeps.
+ *
+ * Snapshots are retained for seven days, but the recorder writes about one row a
+ * second and the per-token read cap converts that into roughly 55 hours. Accepting
+ * a seven-day request would return a record computed over the most recent quarter of
+ * it, labelled as seven days. Clamping is the honest answer; the caller sees the
+ * window it actually got.
+ */
+const MAX_LOOKBACK_MS = SERVABLE_LOOKBACK_MS
 const MAX_SIGNALS = 20_000
 
 /** A bounded number from the query string, or the fallback. */
@@ -43,6 +53,10 @@ function firstString(raw: unknown): string | undefined {
 }
 
 export interface TrackRecordResponse {
+  /** The window actually measured, after clamping. */
+  lookbackMs: number
+  /** The longest window the store can serve at the current write rate. */
+  maxLookbackMs: number
   trackRecord: TrackRecord
   /** How much history exists at all, so an empty record can be explained. */
   store: ReturnType<typeof storeStats>
@@ -98,6 +112,8 @@ export default function handler(
     })
 
     const body: TrackRecordResponse = {
+      lookbackMs,
+      maxLookbackMs: MAX_LOOKBACK_MS,
       trackRecord,
       store: storeStats(),
       clearedForLiveOrders: trackRecord.sufficientToCalibrate,
