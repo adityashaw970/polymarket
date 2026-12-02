@@ -69,30 +69,164 @@ export function formatDaysAgo(days: number): string {
 // CALCULATION UTILITIES
 // ============================================================================
 
+export interface WalletWinRateStats {
+  /** Primary display win rate: real non-bond (<98c entry) settled win rate when available, else overall settled win rate; -1 if unknown. */
+  winRate: number;
+  /** Overall settled market-count win rate including 98c+ bond farms. */
+  rawWinRate: number;
+  /** Dollar-weighted win rate: winUsd / (winUsd + lossUsd) in [0, 1], or -1 if unknown. */
+  dollarWinRate: number;
+  /** Profit factor: winUsd / lossUsd (null when zero losses). */
+  profitFactor: number | null;
+  wins: number;
+  losses: number;
+  settledMarkets: number;
+  /** Non-bond (<98c entry) settled wins & losses (filters out 99.9c post-match yield farming). */
+  realWins: number;
+  realLosses: number;
+  realSettledMarkets: number;
+  winUsd: number;
+  lossUsd: number;
+  realizedPnl: number;
+}
+
+/**
+ * Compute true prediction-market win rate from closed/settled positions AND
+ * settled open positions (including unredeemed $0 losers where Polymarket sets
+ * `redeemable: true` and `current_price: 0`).
+ *
+ * Groups by `conditionId` so hedging YES + NO or partial splits/merges within
+ * the same market net to a single honest market outcome:
+ *   - WIN  = net market PnL > $0.01
+ *   - LOSS = net market PnL < -$0.01
+ *
+ * Also separates real directional bets (`avgPrice < 0.98`) from 98c-99.9c
+ * settled-match bond farms, and computes Dollar-Weighted Win Rate + Profit
+ * Factor so a wallet making $1 on 99.9c farms while losing -$50K on underdogs
+ * cannot masquerade as a 99% winner.
+ */
+export function computeTrueWalletWinRate(
+  closedPositions: UserPosition[],
+  openPositions: UserPosition[] = [],
+  now: number = Date.now(),
+): WalletWinRateStats {
+  const byCondition = new Map<string, { netPnl: number; cost: number; minAvgPrice: number }>();
+  const seenAssetKey = new Set<string>();
+
+  const addLeg = (p: UserPosition, pnl: number) => {
+    const cid = p.conditionId || p.marketId;
+    if (!cid) return;
+    const assetKey = `${cid}:${p.asset || p.outcome || ''}:${p.status || ''}`;
+    if (seenAssetKey.has(assetKey)) return;
+    seenAssetKey.add(assetKey);
+    const prev = byCondition.get(cid) ?? { netPnl: 0, cost: 0, minAvgPrice: 1 };
+    prev.netPnl += pnl;
+    prev.cost += p.totalCostUsdc ?? p.initialValue ?? 0;
+    if (p.avgPrice > 0 && p.avgPrice < prev.minAvgPrice) {
+      prev.minAvgPrice = p.avgPrice;
+    }
+    byCondition.set(cid, prev);
+  };
+
+  for (const p of closedPositions) {
+    const pnl = p.realizedPnl !== undefined && Number.isFinite(p.realizedPnl)
+      ? p.realizedPnl
+      : p.cashPnl;
+    if (!Number.isFinite(pnl)) continue;
+    addLeg(p, pnl);
+  }
+
+  for (const p of openPositions) {
+    if (String(p.status ?? '').toUpperCase() === 'CLOSED') {
+      const pnl = p.realizedPnl !== undefined && Number.isFinite(p.realizedPnl)
+        ? p.realizedPnl
+        : p.cashPnl;
+      if (Number.isFinite(pnl)) addLeg(p, pnl);
+      continue;
+    }
+    const rt = Date.parse(p.resolveTime);
+    const isResolvedByDate = Number.isFinite(rt) && rt > 0 && rt <= now;
+    // IMPORTANT: On Polymarket Data API v2, unredeemed $0 losers stay in `OPEN`
+    // with `redeemable: true`, `current_price: 0`, `current_value: 0`, and `total_pnl < 0`!
+    // Never require `!p.redeemable` to count an expired worthless loser.
+    const expiredWorthless =
+      p.currentValue < 0.01 &&
+      p.initialValue > 0.01 &&
+      (p.redeemable || p.price <= 0.001 || isResolvedByDate);
+    const claimableWin = p.redeemable && (p.currentValue > 0.01 || p.cashPnl > 0.01);
+    const settledAt100 = p.price >= 0.999 && p.initialValue > 0.01 && isResolvedByDate;
+    if (p.redeemable || expiredWorthless || claimableWin || settledAt100) {
+      const pnl = Number.isFinite(p.cashPnl) && p.cashPnl !== 0
+        ? p.cashPnl
+        : p.currentValue - p.initialValue;
+      addLeg(p, pnl);
+    }
+  }
+
+  let wins = 0;
+  let losses = 0;
+  let realWins = 0;
+  let realLosses = 0;
+  let winUsd = 0;
+  let lossUsd = 0;
+
+  for (const m of byCondition.values()) {
+    if (m.netPnl > 0.01) {
+      wins++;
+      winUsd += m.netPnl;
+      if (m.minAvgPrice < 0.98) realWins++;
+    } else if (m.netPnl < -0.01) {
+      losses++;
+      lossUsd += Math.abs(m.netPnl);
+      if (m.minAvgPrice < 0.98) realLosses++;
+    }
+  }
+
+  const settledMarkets = wins + losses;
+  const realSettledMarkets = realWins + realLosses;
+  const rawWinRate = settledMarkets > 0 ? wins / settledMarkets : -1;
+  const realWinRate = realSettledMarkets > 0 ? realWins / realSettledMarkets : rawWinRate;
+  const totalVolPnl = winUsd + lossUsd;
+  const dollarWinRate = totalVolPnl > 0 ? winUsd / totalVolPnl : -1;
+  const profitFactor = lossUsd > 0.01 ? winUsd / lossUsd : winUsd > 0.01 ? null : null;
+
+  return {
+    winRate: realSettledMarkets >= 3 ? realWinRate : rawWinRate,
+    rawWinRate,
+    dollarWinRate,
+    profitFactor,
+    wins,
+    losses,
+    settledMarkets,
+    realWins,
+    realLosses,
+    realSettledMarkets,
+    winUsd,
+    lossUsd,
+    realizedPnl: winUsd - lossUsd,
+  };
+}
+
 /**
  * Win rate for a prediction-market trader.
  *
- * Prediction markets have no "winning trade" in the spot-market sense — each
- * outcome token resolves to $1 (you were right) or $0 (you were wrong), or you
- * exit early by selling. So a market (keyed by conditionId) counts as a WIN
- * when either:
- *   1. the wallet received a positive, NON-ZERO redeem — it held the winning
- *      outcome to resolution and claimed it (or the position resolved in its
- *      favor and is still claimable, i.e. `redeemable`), or
- *   2. the wallet SOLD and its sell proceeds in that market exceeded its buy
- *      cost — a profit realized before resolution ("if user had sell, must be
- *      in profit only with respect to buy").
- *
- * The denominator counts only SETTLED markets: a win, or a DECIDED loss
- * (redeemed nothing and either sold the whole position out below cost, or held
- * a resolved position that expired worthless). Markets whose position is still
- * open and undecided are skipped so they neither help nor hurt the rate.
+ * When `positions` contains settled/closed rows (`status === 'CLOSED'` or
+ * `realizedPnl`), uses exact net-PnL-per-market classification; otherwise falls
+ * back to trade + redemption + position reconciliation while guarding against
+ * partial-hedge redeems below buy cost.
  */
 export function calculateWinRate(
   trades: UserTrade[],
   redemptions: UserActivity[] = [],
   positions: UserPosition[] = []
 ): number {
+  const closedRows = positions.filter((p) => String(p.status ?? '').toUpperCase() === 'CLOSED');
+  const openRows = positions.filter((p) => String(p.status ?? '').toUpperCase() !== 'CLOSED');
+  if (closedRows.length > 0) {
+    const stats = computeTrueWalletWinRate(closedRows, openRows);
+    if (stats.settledMarkets > 0) return stats.winRate;
+  }
+
   const WORTHLESS_USD = 0.01; // a resolved holding worth < 1c = expired loser
   const now = Date.now();
 
@@ -106,6 +240,7 @@ export function calculateWinRate(
     resolved: boolean; // every held position for this market has resolved
     redeemable: boolean; // a resolved position is still claimable (pending win)
     residualValue: number; // USD still held in this market's positions
+    cashPnlSum: number;
   }
 
   const markets = new Map<string, MarketAgg>();
@@ -122,6 +257,7 @@ export function calculateWinRate(
         resolved: false,
         redeemable: false,
         residualValue: 0,
+        cashPnlSum: 0,
       };
       markets.set(conditionId, m);
     }
@@ -140,14 +276,11 @@ export function calculateWinRate(
     }
   }
 
-  // Only positive, non-zero REDEEM cash-outs count — you can never redeem the
-  // losing side of a market, so a positive redeem is a proven correct call.
   for (const r of redemptions) {
     if (!r.conditionId || r.type !== 'REDEEM' || r.cashChanged <= 0) continue;
     ensure(r.conditionId).redeemRevenue += r.cashChanged;
   }
 
-  // Fold in live position state so a decided loss can be told from an open bet.
   const posByMarket = new Map<string, UserPosition[]>();
   for (const p of positions) {
     if (!p.conditionId) continue;
@@ -159,6 +292,7 @@ export function calculateWinRate(
     m.hasPosition = true;
     m.redeemable = posList.some((p) => p.redeemable);
     m.residualValue = posList.reduce((sum, p) => sum + (p.currentValue || 0), 0);
+    m.cashPnlSum = posList.reduce((sum, p) => sum + (p.cashPnl || 0), 0);
     m.resolved = posList.every((p) => {
       const rt = Date.parse(p.resolveTime);
       return Number.isFinite(rt) && rt > 0 && rt <= now;
@@ -170,17 +304,19 @@ export function calculateWinRate(
   let wins = 0;
   let settled = 0;
   for (const m of markets.values()) {
-    const claimedWin = m.redeemRevenue > 0;
+    const totalReturned = m.redeemRevenue + m.sellRevenue;
+    // Guard against partial-hedge dust redeems: if we have buyCost in window,
+    // total cash returned must exceed buyCost to count as a net win.
+    const claimedWin = m.redeemRevenue > 0 && (m.buyCost <= 0 || totalReturned > m.buyCost);
     const soldInProfit = m.sellShares > 0 && m.buyCost > 0 && m.sellRevenue > m.buyCost;
-    const pendingClaimWin = m.resolved && m.redeemable; // resolved in their favor, not yet redeemed
+    const pendingClaimWin = m.resolved && m.redeemable && (m.buyCost <= 0 || m.cashPnlSum > 0);
     const isWin = claimedWin || soldInProfit || pendingClaimWin;
 
-    // Decided loss: nothing positive redeemed/claimable, and either they exited
-    // the whole position below cost, or a resolved position expired worthless.
     const soldOutAtLoss =
-      m.buyShares > 0 && m.sellShares >= m.buyShares * 0.999 && m.sellRevenue <= m.buyCost;
+      m.buyShares > 0 && m.sellShares >= m.buyShares * 0.999 && totalReturned <= m.buyCost;
     const expiredWorthless = m.resolved && !m.redeemable && m.residualValue < WORTHLESS_USD;
-    const isDecidedLoss = !isWin && (soldOutAtLoss || expiredWorthless);
+    const redeemAtNetLoss = m.redeemRevenue > 0 && m.buyCost > 0 && totalReturned <= m.buyCost;
+    const isDecidedLoss = !isWin && (soldOutAtLoss || expiredWorthless || redeemAtNetLoss);
 
     if (isWin) {
       wins++;
@@ -188,7 +324,6 @@ export function calculateWinRate(
     } else if (isDecidedLoss) {
       settled++;
     }
-    // else: open / undecided market — skip (neither win nor settled)
   }
 
   return settled > 0 ? wins / settled : 0;

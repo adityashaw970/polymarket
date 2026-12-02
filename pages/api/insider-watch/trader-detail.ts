@@ -5,6 +5,7 @@ import { polymarketAPI } from '@/polymarket-api'
 import { analyzeRealPnLCurve, downsamplePnLSeries } from '@/insider-pnl-analyzer'
 import {
   calculateWinRate,
+  computeTrueWalletWinRate,
   createErrorResponse,
   createSuccessResponse,
   daysAgo,
@@ -66,7 +67,15 @@ export interface TraderDetail {
   joinedAt: number // ms epoch (0 if unknown)
   joinedDaysAgo: number
   predictions: number
-  winRate: number // 0-1, corrected prediction-market win rate
+  winRate: number // 0-1 directional settled win rate, or -1 if no settled markets
+  winCount?: number
+  lossCount?: number
+  settledMarkets?: number
+  rawWinRate?: number
+  allWins?: number
+  allLosses?: number
+  dollarWinRate?: number
+  profitFactor?: number | null
   volume: number
   pnl: number // all-time board P&L
   windows: Record<Window, TraderWindow>
@@ -118,20 +127,21 @@ export default async function handler(
     return res.status(400).json(createErrorResponse('Invalid wallet address'))
   }
 
-  const cacheKey = `trader-detail-v1:${wallet.toLowerCase()}`
+  const cacheKey = `trader-detail-v2:${wallet.toLowerCase()}`
   const cached = cache.get<TraderDetail>(cacheKey)
   if (cached) {
     return res.status(200).json(createSuccessResponse(cached))
   }
 
   try {
-    const [profile, trades, positions, redeems, tradedCount, board, s1d, s1w, s1m] =
+    const [profile, trades, positions, closedPositions, redeems, tradedCount, board, s1d, s1w, s1m] =
       await Promise.all([
         polymarketAPI.getProfile(wallet).catch(() => null),
         polymarketAPI
           .getTrades({ user: wallet, limit: 500, sortBy: 'timestamp', sortDirection: 'desc' })
           .catch((): UserTrade[] => []),
         polymarketAPI.getPositions({ user: wallet, limit: 500 }).catch((): UserPosition[] => []),
+        polymarketAPI.getClosedPositions({ user: wallet, limit: 500, maxPages: 3 }).catch((): UserPosition[] => []),
         polymarketAPI
           .getActivity({ user: wallet, type: 'REDEEM', limit: 500 })
           .catch((): UserActivity[] => []),
@@ -150,9 +160,12 @@ export default async function handler(
           .catch((): PnLPoint[] => []),
       ])
 
-    // Corrected prediction-market win rate: a positive redeem, or a sell in
-    // profit vs. buy cost, counts as a win; only settled markets are counted.
-    const winRate = calculateWinRate(trades, redeems, positions)
+    const trueWinStats = computeTrueWalletWinRate(closedPositions, positions)
+    const useReal = trueWinStats.realSettledMarkets >= 3
+    const winRate =
+      trueWinStats.settledMarkets > 0
+        ? trueWinStats.winRate
+        : calculateWinRate(trades, redeems, positions)
 
     const boardRow =
       board.find((b) => b.proxyWallet.toLowerCase() === wallet.toLowerCase()) ?? board[0]
@@ -194,6 +207,14 @@ export default async function handler(
       joinedDaysAgo: joinedAt > 0 ? daysAgo(joinedAt) : 0,
       predictions,
       winRate,
+      winCount: useReal ? trueWinStats.realWins : trueWinStats.wins,
+      lossCount: useReal ? trueWinStats.realLosses : trueWinStats.losses,
+      settledMarkets: useReal ? trueWinStats.realSettledMarkets : trueWinStats.settledMarkets,
+      rawWinRate: trueWinStats.rawWinRate,
+      allWins: trueWinStats.wins,
+      allLosses: trueWinStats.losses,
+      dollarWinRate: trueWinStats.dollarWinRate,
+      profitFactor: trueWinStats.profitFactor,
       volume,
       pnl,
       windows: {

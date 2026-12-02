@@ -10,7 +10,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
-    "backtest": "tsx scripts/backtest-signal.ts"
+    "backtest": "tsx scripts/backtest-signal.ts",
+    "bot": "tsx src/bot/alpha-bot-cli.ts",
+    "bot:once": "tsx src/bot/alpha-bot-cli.ts --once",
+    "bot:paper": "set PAPER_TRADING=true && tsx src/bot/alpha-bot-cli.ts"
   },
   "dependencies": {
     "@prisma/client": "^7.8.0",
@@ -39,6 +42,7 @@
     "@types/node": "^20.19.42",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19",
+    "@types/ws": "^8.18.2",
     "eslint": "^9",
     "eslint-config-next": "16.2.7",
     "jest": "^30.4.2",

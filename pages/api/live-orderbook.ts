@@ -1,5 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
-import { polymarketAPI } from '../../polymarket-api'
+import { polymarketAPI, type ClobMarketMetadata } from '../../polymarket-api'
 import { computeOrderBookAnalytics, createOrderBookSnapshot } from '@/orderbook-analytics'
 import { processToken, type TokenSignal } from '@/signal-pipeline'
 import { getBookRecorder, type RecorderStatus } from '@/book-recorder'
@@ -8,9 +8,24 @@ import { TRACK_RECORD_DEFAULTS } from '@/track-record'
 import { getEventProbability } from '@/event-state/provider'
 import type { EventProbability } from '@/event-state/provider'
 import type { MatchFailure } from '@/event-state/map'
-import { cache, CacheKeys, CACHE_TTL } from '../../cache'
+import { cache } from '../../cache'
 import { createSuccessResponse, createErrorResponse, pLimit } from '../../utils'
-import { APIResponse, GammaEvent, OrderBook, OrderBookAnalytics, CLOBPrice } from '../../types'
+import { APIResponse, GammaEvent, OrderBook, OrderBookAnalytics, OrderBookSnapshot, UserTrade } from '../../types'
+import { computeEdgeSignal, type BookSnapshotLike, type EdgeDetectorResult } from '@/engines/edge-detector'
+import { resolveMarketFriction, type FeeSource } from '@/engines/fees'
+import {
+  computeEventIntel,
+  rankEventOpportunities,
+  type EventIntelSummary,
+  type RankedEventOpportunity,
+} from '@/engines/esports-quant'
+import {
+  findMatchingEsportsMatch,
+  isEsportsTitle,
+  resolveEsportsOutcomeProb,
+  type LiveMatch,
+} from '@/external/esports-connector'
+import { getSnapshotSeries, getTrades } from '@/store/db'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -46,7 +61,22 @@ interface LiveTokenData {
     bidLevels: number
     askLevels: number
   } | null
+  recentTrades: {
+    price: number
+    size: number
+    side: 'BUY' | 'SELL'
+    timestamp: number
+    proxyWallet?: string
+    traderName?: string
+    userUsername?: string
+    hashId?: string
+  }[]
   hasLiveBook: boolean
+  /**
+   * 8-factor microstructure edge signal from the edge detector engine.
+   * Null when the edge detector couldn't run (e.g. no book available).
+   */
+  edge: EdgeDetectorResult | null
 }
 
 export interface LiveMarketData {
@@ -54,7 +84,20 @@ export interface LiveMarketData {
   conditionId: string
   title: string
   question: string
+  groupItemTitle?: string
+  sportsMarketType?: string
+  umaResolutionStatus?: string
+  line?: number
+  feeRateBps?: number
+  feeSource?: FeeSource
+  minTickSize?: number
+  minOrderShares?: number
+  secondsDelay?: number
+  rewardsMaxSpread?: number | null
+  rewardsMinSize?: number | null
+  negRisk?: boolean
   outcomes: string[]
+  outcomePrices?: number[]
   active: boolean
   closed: boolean
   volume24hr: number
@@ -70,6 +113,14 @@ export interface LiveOrderbookResponse {
   eventDescription: string
   active: boolean
   closed: boolean
+  liveEventScore?: {
+    live: boolean
+    ended: boolean
+    score: string | null
+    period: string | null
+    elapsed: string | null
+    gameId?: number | null
+  }
   computedAt: string
   resolvedVia: string
   markets: LiveMarketData[]
@@ -93,6 +144,27 @@ export interface LiveOrderbookResponse {
     /** Tokens whose signal currently clears every risk gate. */
     tokensClearingGates: number
   }
+  /** Advanced liquidity-weighted, spoof-filtered event book & whale/cluster intelligence. */
+  eventIntel?: EventIntelSummary
+  /** Live matched esports telemetry (server-resolved so edge & matrix use real match state). */
+  esportsMatch?: {
+    matchId: string
+    source: string
+    game: string
+    tournament: string
+    teamA: string
+    teamB: string
+    bestOf: number
+    mapScore: [number, number]
+    currentMap: string
+    currentMapNumber: number
+    roundScore: [number, number]
+    teamASide: 'CT' | 'T' | 'unknown'
+    winProbTeamA: number
+    sportsbookProbTeamA?: number | null
+    goldLead?: number
+    gameTimeSec?: number
+  } | null
   /**
    * Whether the snapshot series is actually being recorded, and at what cadence.
    *
@@ -117,6 +189,14 @@ export interface LiveOrderbookResponse {
    * Never served from cache, for the same reason as `recording`.
    */
   evaluation: RunnerStatus
+  /** Cross-market execution ranking across every active token in this event. */
+  eventMatrix?: {
+    bestOpportunity: RankedEventOpportunity | null
+    ranked: RankedEventOpportunity[]
+    settling?: RankedEventOpportunity[]
+    suspect?: RankedEventOpportunity[]
+    structuralDislocations: Array<{ marketTitle: string; outcomeName: string; edgeCents: number; note: string }>
+  }
   tip: string
 }
 
@@ -248,6 +328,130 @@ function startWatching(tokenIds: string[]): void {
   getSignalRunner().start()
 }
 
+const MAX_BOOK_HISTORY_TOKENS = 400
+const MAX_BOOK_HISTORY_PER_TOKEN = 15
+const recentBookHistory = new Map<string, OrderBook[]>()
+
+function recordAndGetBookHistory(tokenId: string, book: OrderBook): OrderBook[] {
+  let list = recentBookHistory.get(tokenId)
+  if (!list) {
+    if (recentBookHistory.size >= MAX_BOOK_HISTORY_TOKENS) {
+      const oldestKey = recentBookHistory.keys().next().value
+      if (oldestKey) recentBookHistory.delete(oldestKey)
+    }
+    list = []
+    recentBookHistory.set(tokenId, list)
+  }
+
+  const prev = list.length > 0 ? list[list.length - 1] : null
+  const prior = [...list]
+
+  // Only push if book actually moved or timestamp advanced
+  const topBid = book.bids[0]?.price ?? 0
+  const topBidSz = book.bids[0]?.size ?? 0
+  const topAsk = book.asks[0]?.price ?? 0
+  const topAskSz = book.asks[0]?.size ?? 0
+  const prevBid = prev?.bids[0]?.price ?? 0
+  const prevBidSz = prev?.bids[0]?.size ?? 0
+  const prevAsk = prev?.asks[0]?.price ?? 0
+  const prevAskSz = prev?.asks[0]?.size ?? 0
+
+  const changed =
+    !prev ||
+    book.timestamp > prev.timestamp ||
+    topBid !== prevBid ||
+    topBidSz !== prevBidSz ||
+    topAsk !== prevAsk ||
+    topAskSz !== prevAskSz
+
+  if (changed) {
+    // Store a lightweight snapshot copy with normalized monotonic timestamp
+    const stamp = prev && book.timestamp <= prev.timestamp ? Date.now() : book.timestamp
+    list.push({
+      ...book,
+      timestamp: stamp,
+      bids: book.bids.slice(0, 25),
+      asks: book.asks.slice(0, 25),
+    })
+    if (list.length > MAX_BOOK_HISTORY_PER_TOKEN) {
+      list.shift()
+    }
+  }
+
+  return prior
+}
+
+function buildEdgeHistoryInputs(
+  tokenId: string,
+  l2History: OrderBook[],
+  liveTrades: UserTrade[],
+): {
+  previousBooks: BookSnapshotLike[]
+  bookBeforeLastTrade: OrderBook | null
+  mergedTrades: UserTrade[]
+} {
+  // 1. Persisted snapshots from SQLite (written by BookRecorder at ~1Hz)
+  const persistedSnaps = getSnapshotSeries(tokenId, 300_000, 60)
+  const snapshotLikes: BookSnapshotLike[] = persistedSnaps.map((row): OrderBookSnapshot => ({
+    tokenId: row.tokenId,
+    timestamp: row.ts,
+    totalBidSize: row.mid > 0 ? row.bidUsd10 / row.mid : 0,
+    totalAskSize: row.mid > 0 ? row.askUsd10 / row.mid : 0,
+    spread: row.spread,
+    midpoint: row.mid,
+    imbalance: row.imbTop10,
+  }))
+
+  const seenTs = new Set(snapshotLikes.map((s) => s.timestamp))
+  for (const ob of l2History) {
+    if (!seenTs.has(ob.timestamp)) {
+      snapshotLikes.push(ob)
+      seenTs.add(ob.timestamp)
+    }
+  }
+
+  // 2. Merge live API trades with persisted SQLite trades (deduped by hashId)
+  const storedTrades = getTrades(tokenId, 3_600_000, 400)
+  const byKey = new Map<string, UserTrade>()
+  for (const t of storedTrades) {
+    const key = t.hashId || `${t.ts}-${t.price}-${t.size}-${t.side}`
+    byKey.set(key, {
+      proxyWallet: t.wallet,
+      conditionId: '',
+      marketId: '',
+      marketTitle: '',
+      outcome: '',
+      side: t.side === 'SELL' ? 'SELL' : 'BUY',
+      sharesTraded: t.size,
+      pricePerShare: t.price,
+      totalCost: t.price * t.size,
+      timestamp: t.ts,
+      hashId: t.hashId,
+    })
+  }
+  for (const t of liveTrades) {
+    const key = t.hashId || `${t.timestamp}-${t.pricePerShare}-${t.sharesTraded}-${t.side}`
+    byKey.set(key, t)
+  }
+  const mergedTrades = Array.from(byKey.values()).sort((a, b) => a.timestamp - b.timestamp)
+
+  const bookBeforeLastTrade = l2History.length > 0 ? l2History[l2History.length - 1] : null
+  return {
+    previousBooks: snapshotLikes,
+    bookBeforeLastTrade,
+    mergedTrades,
+  }
+}
+
+interface AnalyzedTokenRaw {
+  data: LiveTokenData
+  book: OrderBook | null
+  previousBooks: BookSnapshotLike[]
+  bookBeforeLastTrade: OrderBook | null
+  mergedTrades: UserTrade[]
+  clobMarket: ClobMarketMetadata | null
+}
+
 /** Analyze a single token — wraps everything in try/catch to never throw. */
 async function analyzeToken(
   tokenId: string,
@@ -255,8 +459,16 @@ async function analyzeToken(
   outcomeName: string,
   conditionId: string,
   /** Market text used to locate a real-world fixture for this outcome. */
-  marketContext: { question: string; slug?: string; outcomeNames?: string[] }
-): Promise<LiveTokenData> {
+  marketContext: {
+    title?: string
+    question: string
+    slug?: string
+    outcomeNames?: string[]
+    closed?: boolean
+    isEsports?: boolean
+    esportsMatch?: LiveMatch | null
+  }
+): Promise<AnalyzedTokenRaw> {
   const defaultResult: LiveTokenData = {
     tokenId,
     outcomeIndex,
@@ -266,62 +478,58 @@ async function analyzeToken(
     eventState: null,
     unattributedTrades: 0,
     bookSnapshot: null,
+    recentTrades: [],
     hasLiveBook: false,
+    edge: null,
+  }
+  const emptyRaw: AnalyzedTokenRaw = {
+    data: defaultResult,
+    book: null,
+    previousBooks: [],
+    bookBeforeLastTrade: null,
+    mergedTrades: [],
+    clobMarket: null,
   }
 
   try {
     // ── Check caches first ─────────────────────────────────────────────────────
     const tradesCacheKey = `trades-mkt:${conditionId}`
-    const priceCacheKey  = `prices-1d:${tokenId}`
+    const clobMktCacheKey = `clob-mkt:${conditionId}`
     const snapshotKey    = `ob-snapshot:${tokenId}`
 
     const cachedTrades   = cache.get<Awaited<ReturnType<typeof polymarketAPI.getTrades>>>(tradesCacheKey)
-    const cachedPrices   = cache.get<CLOBPrice[]>(priceCacheKey)
+    const cachedClobMkt  = cache.get<ClobMarketMetadata>(clobMktCacheKey)
 
-    // ✅ Short timeout race: return [] if prices-history is too slow (volatility falls back to 0)
-    const PRICE_TIMEOUT_MS = 3_000
-    const priceHistoryPromise = cachedPrices
-      ? Promise.resolve(cachedPrices)
-      : Promise.race([
-          polymarketAPI.getPriceHistory({ tokenId, interval: '1h', fidelity: 10 }),
-          new Promise<CLOBPrice[]>(resolve => setTimeout(() => resolve([]), PRICE_TIMEOUT_MS))
-        ])
-
-    // ✅ Use allSettled so a timeout on trades/prices doesn't kill the whole token
-    const [bookResult, tradesResult, priceResult, clobMarketResult] = await Promise.allSettled([
-      tryFetchBook(tokenId),
-      cachedTrades ? Promise.resolve(cachedTrades) : polymarketAPI.getTrades({ market: conditionId, limit: 100 }),
-      priceHistoryPromise,
-      polymarketAPI.getClobMarket(conditionId),
+    // ✅ Use allSettled so a timeout on trades/metadata doesn't kill the whole token
+    // Skip /book fetch on closed markets (CLOB returns 404 No orderbook exists)
+    const [bookResult, tradesResult, clobMarketResult] = await Promise.allSettled([
+      marketContext.closed ? Promise.resolve(null) : tryFetchBook(tokenId),
+      cachedTrades ? Promise.resolve(cachedTrades) : polymarketAPI.getTrades({ market: conditionId, limit: 150 }),
+      marketContext.closed
+        ? Promise.resolve(null)
+        : cachedClobMkt
+          ? Promise.resolve(cachedClobMkt)
+          : polymarketAPI.getClobMarket(conditionId),
     ])
 
     const book         = bookResult.status   === 'fulfilled' ? bookResult.value   : null
     const receivedAt   = Date.now()
     const trades       = tradesResult.status === 'fulfilled' ? tradesResult.value : []
-    const priceHistory = priceResult.status  === 'fulfilled' ? priceResult.value  : []
     const clobMarket   = clobMarketResult.status === 'fulfilled' ? clobMarketResult.value : null
+    if (clobMarket && !cachedClobMkt) {
+      cache.set(clobMktCacheKey, clobMarket, 60_000)
+    }
     const minTickSize  = clobMarket?.minTickSize ?? 0.001
 
-    // Cache whatever succeeded
+    // Short 5s cache on live trades so flow/VPIN/clusters stay fresh
     if (tradesResult.status === 'fulfilled' && !cachedTrades) {
-      cache.set(tradesCacheKey, trades, 30_000)
-    }
-    if (priceResult.status === 'fulfilled' && !cachedPrices) {
-      cache.set(priceCacheKey, priceHistory, 30_000)
+      cache.set(tradesCacheKey, trades, 5_000)
     }
 
     if (!book) {
-      return defaultResult
+      return emptyRaw
     }
 
-    // Attribute each trade to exactly one token, or to none.
-    //
-    // This used to end in `return true`, which put any trade the API did not label
-    // into EVERY token's list — so one trade became two, its size was counted twice
-    // in the whale z-score, and the YES+NO whale panel showed it as two separate
-    // orders. An unattributable trade is now dropped from the per-token view rather
-    // than smeared across all of them; `unattributedTrades` reports how many, so a
-    // silent gap can never masquerade as a quiet market.
     let unattributedTrades = 0
     const tokenTrades = trades.filter(t => {
       if (t.asset) return t.asset === tokenId
@@ -331,35 +539,45 @@ async function analyzeToken(
     })
 
     const previousSnapshot = cache.get<ReturnType<typeof createOrderBookSnapshot>>(snapshotKey)
-    const analytics = computeOrderBookAnalytics(book, tokenTrades, priceHistory, previousSnapshot, minTickSize)
+    const analytics = computeOrderBookAnalytics(book, tokenTrades, [], previousSnapshot, minTickSize)
     cache.set(snapshotKey, createOrderBookSnapshot(book), 600_000)
 
-    // The one input that is not downstream of this same tape. Fetched before the
-    // signal so its probability can feed the divergence term, and kept in full so
-    // the panel can show the score and the reason rather than a bare number.
-    // Never allowed to fail the token: no fixture is the common case, not an error.
+    // Real-world exogenous probability:
+    //   1. Esports live match telemetry (BO3.gg / LoL / OpenDota) when event is esports
+    //   2. ESPN live scoreboard when event is traditional sports
     let eventState: EventProbability | MatchFailure | null = null
-    try {
-      eventState = await getEventProbability({
-        question: marketContext.question,
-        slug: marketContext.slug,
-        outcomeNames: marketContext.outcomeNames,
-        outcomeName,
-      })
-    } catch (err) {
-      console.error(`[analyzeToken] event state failed for ${tokenId}:`, err)
+    let esportsImpliedProb: number | null = null
+    if (marketContext.isEsports) {
+      if (marketContext.esportsMatch) {
+        const resolved = resolveEsportsOutcomeProb(
+          marketContext.esportsMatch,
+          marketContext.title ?? marketContext.question,
+          marketContext.question,
+          outcomeName,
+          marketContext.outcomeNames ?? [],
+        )
+        if (resolved) esportsImpliedProb = resolved.prob
+      }
+    } else {
+      try {
+        eventState = await getEventProbability({
+          question: marketContext.question,
+          slug: marketContext.slug,
+          outcomeNames: marketContext.outcomeNames,
+          outcomeName,
+        })
+      } catch (err) {
+        console.error(`[analyzeToken] event state failed for ${tokenId}:`, err)
+      }
     }
 
-    // Only an actionable reading is handed to the engine. A suppressed one leaves
-    // eventDivergence reading "no data", which is the honest rendering of "there is
-    // a number and it should not be traded on".
     const eventImpliedProb =
-      eventState && 'prob' in eventState && eventState.actionable ? eventState.prob : null
+      esportsImpliedProb != null
+        ? esportsImpliedProb
+        : eventState && 'prob' in eventState && eventState.actionable
+          ? eventState.prob
+          : null
 
-    // Hand it to the runner too, which evaluates at 1s and has no way to find a
-    // fixture on its own — locating one needs the market's question and slug, which
-    // only this path carries. `null` is pushed as readily as a number: it means the
-    // divergence term stays unavailable, which is a fact worth keeping fresh.
     getSignalRunner().setContext(tokenId, eventImpliedProb)
 
     // Persist, then score, then gate. This is also where the trade list gets
@@ -377,25 +595,52 @@ async function analyzeToken(
       console.error(`[analyzeToken] signal pipeline failed for ${tokenId}:`, err)
     }
 
-    return {
+    const l2History = recordAndGetBookHistory(tokenId, book)
+    const { previousBooks, bookBeforeLastTrade, mergedTrades } = buildEdgeHistoryInputs(
       tokenId,
-      outcomeIndex,
-      outcomeName,
-      analytics,
-      signal,
-      eventState,
-      unattributedTrades,
-      bookSnapshot: {
-        bids: book.bids.slice(0, 20),
-        asks: book.asks.slice(0, 20),
-        bidLevels: book.bids.length,
-        askLevels: book.asks.length,
+      l2History,
+      tokenTrades,
+    )
+
+    const recentTrades = mergedTrades.slice(-120).map(t => ({
+      price: t.pricePerShare,
+      size: t.sharesTraded,
+      side: t.side,
+      timestamp: t.timestamp,
+      proxyWallet: t.proxyWallet || undefined,
+      traderName: t.traderName,
+      userUsername: t.userUsername,
+      hashId: t.hashId,
+    }))
+
+    return {
+      data: {
+        tokenId,
+        outcomeIndex,
+        outcomeName,
+        analytics,
+        signal,
+        eventState,
+        unattributedTrades,
+        bookSnapshot: {
+          bids: book.bids.slice(0, 20),
+          asks: book.asks.slice(0, 20),
+          bidLevels: book.bids.length,
+          askLevels: book.asks.length,
+        },
+        recentTrades,
+        hasLiveBook: true,
+        edge: null,
       },
-      hasLiveBook: true,
+      book,
+      previousBooks,
+      bookBeforeLastTrade,
+      mergedTrades,
+      clobMarket,
     }
   } catch (err) {
     console.error(`[analyzeToken] Error analyzing token ${tokenId}:`, err)
-    return defaultResult
+    return emptyRaw
   }
 }
 
@@ -531,7 +776,16 @@ export default async function handler(
       )
     }
 
-    const markets = (event.groupedMarkets ?? []).slice(0, maxMarkets)
+    // Sort active, non-closed, higher-volume markets first so closed Map 1/2
+    // markets don't occupy index 0 when the main live series market is open.
+    const markets = [...(event.groupedMarkets ?? [])]
+      .sort((a, b) => {
+        const aOpen = a.active && !a.closed ? 1 : 0
+        const bOpen = b.active && !b.closed ? 1 : 0
+        if (aOpen !== bOpen) return bOpen - aOpen
+        return (b.volume24hr || b.volumeAll || 0) - (a.volume24hr || a.volumeAll || 0)
+      })
+      .slice(0, maxMarkets)
     if (markets.length === 0) {
       return res.status(404).json(
         createErrorResponse(`Event "${event.title}" has no tradeable markets.`)
@@ -546,40 +800,122 @@ export default async function handler(
       tokenIds.forEach((tokenId, idx) => tokenTasks.push({ market, tokenId, idx }))
     }
 
-    // Start recording and evaluating BEFORE the analysis, not after. The per-token
-    // work below is what took 3–52s and made poll-driven snapshots useless; both the
-    // recorder and the runner run on their own clocks, so every second spent here is
-    // a second they are already storing rows and building a streak for.
-    startWatching(tokenTasks.map((t) => t.tokenId))
+    // Start recording and evaluating ONLY for open/active tokens (not settled closed ones).
+    const activeWatchTokens = tokenTasks.filter(t => !t.market.closed).map(t => t.tokenId)
+    if (activeWatchTokens.length > 0) {
+      startWatching(activeWatchTokens)
+    }
+
+    // Resolve live esports telemetry ONCE per event (cached 2.5s) when event is esports
+    const eventIsEsports = isEsportsTitle(`${event.title} ${event.slug}`)
+    const esportsMatch = eventIsEsports
+      ? await findMatchingEsportsMatch(event.title, event.slug).catch(() => null)
+      : null
 
     // Run with max 5 concurrent CLOB requests across all tokens
-    const tokenResults = await pLimit(
+    const rawTokenResults = await pLimit(
       tokenTasks.map(({ market, tokenId, idx }) => () =>
         analyzeToken(
           tokenId,
           idx,
           market.outcomes?.[idx] ?? `Outcome ${idx}`,
           market.conditionId || market.id,
-          // The event slug is what carries the league and both team abbreviations
-          // ("mlb-det-pit-2026-08-19"), so it is the strongest fixture hint available.
-          { question: market.question, slug: event.slug, outcomeNames: market.outcomes ?? [] }
+          {
+            title: market.title,
+            question: market.question,
+            slug: event.slug,
+            outcomeNames: market.outcomes ?? [],
+            closed: market.closed,
+            isEsports: eventIsEsports,
+            esportsMatch,
+          }
         )
       ),
       5 // max 5 concurrent CLOB requests
     )
 
-    // Reassemble into per-market structure, wrapping each in try/catch for safety
+    // Reassemble into per-market structure, running the interconnected edge detector
+    // with full snapshot history + complementary outcome book for binary markets.
     const marketResults: LiveMarketData[] = markets.map((market) => {
       try {
-        const tokens = tokenResults.filter((_, i) =>
+        const marketRaws = rawTokenResults.filter((_, i) =>
           tokenTasks[i].market.id === market.id
         )
+        const clobMeta = marketRaws.find((r) => r.clobMarket != null)?.clobMarket ?? null
+        const friction = resolveMarketFriction({
+          clobTakerBaseFeeBps: clobMeta?.takerBaseFeeBps,
+          clobMakerBaseFeeBps: clobMeta?.makerBaseFeeBps,
+          gammaFeeRateBps: market.feeRateBps,
+          clobTickSize: clobMeta?.minTickSize,
+          gammaTickSize: market.minTickSize,
+          clobMinOrderShares: clobMeta?.minOrderSize,
+          clobSecondsDelay: clobMeta?.secondsDelay,
+          gammaSecondsDelay: market.secondsDelay,
+          rewardsMaxSpread: clobMeta?.rewardsMaxSpread,
+          rewardsMinSize: clobMeta?.rewardsMinSize,
+          negRisk: clobMeta?.negRisk ?? market.negRisk,
+          categoryHint: eventIsEsports ? 'ESPORTS' : 'GENERAL',
+        })
+        const tokens: LiveTokenData[] = marketRaws.map((raw, idx) => {
+          if (!raw.book) return raw.data
+          // For binary markets, supply sibling book for cross-token correlation
+          const siblingBook =
+            marketRaws.length === 2 ? marketRaws[idx === 0 ? 1 : 0]?.book ?? null : null
+          let edge: EdgeDetectorResult | null = null
+          try {
+            const esportsExo = esportsMatch
+              ? resolveEsportsOutcomeProb(
+                  esportsMatch,
+                  market.title,
+                  market.question,
+                  raw.data.outcomeName,
+                  market.outcomes ?? [],
+                )?.prob ?? null
+              : null
+            const exoProb =
+              esportsExo != null
+                ? esportsExo
+                : raw.data.eventState && 'prob' in raw.data.eventState && raw.data.eventState.actionable
+                  ? raw.data.eventState.prob
+                  : null
+            const lastTrade =
+              raw.mergedTrades.length > 0
+                ? raw.mergedTrades[raw.mergedTrades.length - 1].pricePerShare
+                : null
+            edge = computeEdgeSignal({
+              book: raw.book,
+              trades: raw.mergedTrades,
+              previousBooks: raw.previousBooks,
+              bookBeforeLastTrade: raw.bookBeforeLastTrade,
+              complementBook: siblingBook,
+              exogenousProb: exoProb,
+              friction,
+              lastTradePrice: lastTrade,
+            })
+          } catch (err) {
+            console.error(`[live-orderbook] edge detector failed for ${raw.data.tokenId}:`, err)
+          }
+          return { ...raw.data, edge }
+        })
         return {
           marketId: market.id,
           conditionId: market.conditionId,
           title: market.title,
           question: market.question,
+          groupItemTitle: market.groupItemTitle,
+          sportsMarketType: market.sportsMarketType,
+          umaResolutionStatus: market.umaResolutionStatus,
+          line: market.line,
+          feeRateBps: friction.takerFeeRateBps,
+          feeSource: friction.feeSource,
+          minTickSize: friction.tickSize,
+          minOrderShares: friction.minOrderShares,
+          secondsDelay: friction.secondsDelay,
+          rewardsMaxSpread: friction.rewardsMaxSpread,
+          rewardsMinSize: friction.rewardsMinSize,
+          negRisk: friction.negRisk,
           outcomes: market.outcomes ?? [],
+          outcomePrices: market.outcomePrices ?? [],
           active: market.active,
           closed: market.closed,
           volume24hr: market.volume24hr ?? 0,
@@ -595,7 +931,15 @@ export default async function handler(
           conditionId: market.conditionId,
           title: market.title,
           question: market.question,
+          groupItemTitle: market.groupItemTitle,
+          sportsMarketType: market.sportsMarketType,
+          umaResolutionStatus: market.umaResolutionStatus,
+          line: market.line,
+          feeRateBps: market.feeRateBps,
+          secondsDelay: market.secondsDelay,
+          negRisk: market.negRisk,
           outcomes: market.outcomes ?? [],
+          outcomePrices: market.outcomePrices ?? [],
           active: market.active,
           closed: market.closed,
           volume24hr: 0,
@@ -620,12 +964,102 @@ export default async function handler(
 
     const activeMarkets = marketResults.filter(m => m.active && !m.closed).length
 
+    const eventCandidates = marketResults
+      .flatMap((m) =>
+        m.tokens
+          .filter((t) => t.hasLiveBook && t.analytics && t.edge)
+          .map((t) => ({
+            marketId: m.marketId,
+            marketTitle: m.title || m.question,
+            question: m.question || m.title,
+            groupItemTitle: m.groupItemTitle,
+            sportsMarketType: m.sportsMarketType,
+            umaResolutionStatus: m.umaResolutionStatus,
+            line: m.line,
+            active: m.active,
+            closed: m.closed,
+            outcomes: m.outcomes,
+            feeRateBps: m.feeRateBps,
+            secondsDelay: m.secondsDelay,
+            outcomeName: t.outcomeName,
+            tokenId: t.tokenId,
+            bestBid: t.analytics!.bestBid,
+            bestAsk: t.analytics!.bestAsk,
+            midpoint: t.analytics!.midpoint,
+            execution: t.edge!.execution,
+            conviction: t.edge!.conviction,
+            vpin: t.edge!.vpin,
+          })),
+      )
+
+    let currentMapProbTeamA: number | null = null
+    if (esportsMatch) {
+      const mktSample = marketResults.find((m) => m.active && !m.closed)
+      const resolvedSample = mktSample
+        ? resolveEsportsOutcomeProb(
+            esportsMatch,
+            `Map ${esportsMatch.currentMapNumber} Winner`,
+            `Map ${esportsMatch.currentMapNumber} Winner`,
+            esportsMatch.teamA,
+            [esportsMatch.teamA, esportsMatch.teamB],
+          )
+        : null
+      currentMapProbTeamA = resolvedSample?.currentMapProbTeamA ?? null
+    }
+
+    const eventMatrix = rankEventOpportunities({
+      candidates: eventCandidates,
+      matchSeriesProbTeamA: esportsMatch?.winProbTeamA ?? null,
+      currentMapProbTeamA,
+      activeMapNumber: esportsMatch?.currentMapNumber ?? null,
+      teamAName: esportsMatch?.teamA,
+      teamBName: esportsMatch?.teamB,
+      mapScore: esportsMatch?.mapScore ?? null,
+      bestOf: esportsMatch?.bestOf ?? 3,
+    })
+
+    const eventIntel = computeEventIntel(
+      marketResults
+        .filter((m) => m.active && !m.closed)
+        .flatMap((m) =>
+          m.tokens
+            .filter((t) => t.hasLiveBook && t.analytics && t.edge)
+            .map((t) => ({
+              marketId: m.marketId,
+              marketTitle: m.title || m.question,
+              outcomeIndex: t.outcomeIndex,
+              outcomeName: t.outcomeName,
+              bestBid: t.analytics!.bestBid,
+              bestAsk: t.analytics!.bestAsk,
+              realBidDepthUsd: t.analytics!.realBidDepthUsd,
+              realAskDepthUsd: t.analytics!.realAskDepthUsd,
+              weightedImbalance: t.edge!.quantLead.weightedImbalance,
+              ofiScore: t.edge!.terms.find((x) => x.name === 'bookPressureGradient')?.value ?? 0,
+              bidSpoofScore: t.edge!.bidSpoofScore,
+              askSpoofScore: t.edge!.askSpoofScore,
+              whaleNetUsd: t.edge!.whaleNetUsd,
+              whaleTotalUsd: t.edge!.whaleTotalUsd,
+              clusterCount: t.edge!.metaOrders.length,
+              outlierCount: t.edge!.whaleCount,
+              vpin: t.edge!.vpin,
+            })),
+        ),
+    )
+
     const response: LiveOrderbookResponse = {
       eventSlug: event.slug,
       eventTitle: event.title,
       eventDescription: event.description ?? '',
       active: event.active,
       closed: event.closed,
+      liveEventScore: {
+        live: Boolean(event.live),
+        ended: Boolean(event.ended),
+        score: event.score ?? null,
+        period: event.period ?? null,
+        elapsed: event.elapsed ?? null,
+        gameId: event.gameId ?? null,
+      },
       computedAt: new Date().toISOString(),
       resolvedVia,
       markets: marketResults,
@@ -639,8 +1073,30 @@ export default async function handler(
         eventAvgVolatilityForecast: avgOf(a => a.volatilityForecast),
         tokensClearingGates: allTokens.filter(t => t.signal?.gates.pass).length,
       },
+      eventIntel,
+      esportsMatch: esportsMatch
+        ? {
+            matchId: esportsMatch.matchId,
+            source: esportsMatch.source,
+            game: esportsMatch.game,
+            tournament: esportsMatch.tournament,
+            teamA: esportsMatch.teamA,
+            teamB: esportsMatch.teamB,
+            bestOf: esportsMatch.bestOf,
+            mapScore: esportsMatch.mapScore,
+            currentMap: esportsMatch.currentMap,
+            currentMapNumber: esportsMatch.currentMapNumber,
+            roundScore: esportsMatch.roundScore,
+            teamASide: esportsMatch.teamASide,
+            winProbTeamA: esportsMatch.winProbTeamA,
+            sportsbookProbTeamA: esportsMatch.sportsbookProbTeamA,
+            goldLead: esportsMatch.goldLead,
+            gameTimeSec: esportsMatch.gameTimeSec,
+          }
+        : null,
       recording: recordingStatus(),
       evaluation: getSignalRunner().status(),
+      eventMatrix,
       tip: hasLiveData
         ? `Live data for ${totalTokensAnalyzed} token(s). Each market's tokens[] has full analytics.`
         : `Event found but all ${markets.length} market(s) are closed — no live CLOB orderbooks available.`,

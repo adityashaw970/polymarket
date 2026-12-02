@@ -3,11 +3,14 @@ import { describe, expect, it } from 'vitest'
 import {
   applyBookFrame,
   applyPriceChangeFrame,
+  applyLastTradePriceFrame,
+  applyTickSizeChangeFrame,
   toOrderBook,
   type BookFrame,
   type LiveBook,
   type PriceChange,
   type PriceChangeFrame,
+  type WsTradeEvent,
 } from './clob-ws'
 
 // ============================================================================
@@ -252,5 +255,49 @@ describe('toOrderBook', () => {
     expect(ob.asks[0]).toEqual({ price: 0.405, size: 30 })
     expect(ob.bids.some((l) => l.price === 0.4)).toBe(false)
     expect(ob.asks.some((l) => l.price === 0.41)).toBe(false)
+  })
+})
+
+describe('custom feature WS frames (last_trade_price & tick_size_change)', () => {
+  it('records aggressive trade prints and updates lastTradePrice', () => {
+    const books = seeded()
+    const trades = new Map<string, WsTradeEvent[]>()
+    const ev = applyLastTradePriceFrame(
+      books,
+      trades,
+      {
+        event_type: 'last_trade_price',
+        asset_id: A,
+        price: '0.41',
+        size: '75.5',
+        side: 'BUY',
+        fee_rate_bps: '150',
+        timestamp: String(NOW + 2_000),
+      },
+      trackAll,
+      NOW + 2_000,
+    )
+    expect(ev).not.toBeNull()
+    expect(ev?.side).toBe('BUY')
+    expect(ev?.size).toBe(75.5)
+    expect(ev?.feeRateBps).toBe(150)
+    expect(books.get(A)?.lastTradePrice).toBe(0.41)
+    expect(trades.get(A)).toHaveLength(1)
+  })
+
+  it('updates dynamic tickSize on tick_size_change frames', () => {
+    const books = seeded()
+    const res = applyTickSizeChangeFrame(
+      books,
+      {
+        event_type: 'tick_size_change',
+        asset_id: A,
+        old_tick_size: '0.01',
+        new_tick_size: '0.001',
+      },
+      NOW + 3_000,
+    )
+    expect(res?.newTick).toBe(0.001)
+    expect(books.get(A)?.tickSize).toBe(0.001)
   })
 })

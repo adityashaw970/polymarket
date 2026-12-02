@@ -327,7 +327,7 @@ export default async function handler(
       warming.add(key)
       try {
         let state = cache.get<ScanState>(key)
-        if (!state || isStaleComplete(state)) {
+        if (!state || isStaleComplete(state) || state.candidates.length === 0) {
           const candidates = await buildCandidatePool(window, scanTarget)
           state = {
             window,
@@ -338,7 +338,9 @@ export default async function handler(
             startedAt: Date.now(),
             computedAt: new Date().toISOString(),
           }
-          cache.set(key, state, STATE_TTL)
+          // An empty pool means the leaderboard upstream failed — don't cache it
+          // as a finished scan, retry on the next poll instead.
+          if (candidates.length > 0) cache.set(key, state, STATE_TTL)
         }
         if (state.cursor < state.candidates.length) {
           await warmChunk(state, handlerStart + REQUEST_BUDGET_MS)

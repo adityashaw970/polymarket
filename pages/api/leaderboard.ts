@@ -120,12 +120,11 @@ export default async function handler(
         const profileCacheKey = CacheKeys.profile(user.proxyWallet)
         let cachedProfile = cache.get<UserProfile>(profileCacheKey)
 
-        const [tradesRes, posRes, countRes, actRes, redemptRes, profileRes] = await Promise.allSettled([
+        const [tradesRes, posRes, statsRes, redemptRes, profileRes] = await Promise.allSettled([
           polymarketAPI.getTrades({ user: user.proxyWallet, limit: 200, start: startTs }),
           polymarketAPI.getPositions({ user: user.proxyWallet, limit: 100 }),
-          polymarketAPI.getTradedCount(user.proxyWallet),
-          // Cheap — only needs the single earliest row, for joinedAt
-          polymarketAPI.getActivity({ user: user.proxyWallet, limit: 1, sortBy: 'timestamp', sortDirection: 'asc' }),
+          // v2 /user-stats: prediction count + real join date in one call
+          polymarketAPI.getUserStats(user.proxyWallet),
           // Server-side filtered to REDEEM only — so whales with thousands of
           // MAKER_REBATE/REWARD rows don't bury their actual redemptions before
           // a generic limit cuts off
@@ -135,8 +134,8 @@ export default async function handler(
 
         const trades = tradesRes.status === 'fulfilled' ? tradesRes.value : []
         const positions = posRes.status === 'fulfilled' ? posRes.value : []
-        const tradedCount = countRes.status === 'fulfilled' ? countRes.value : 0
-        const earliestActivity = actRes.status === 'fulfilled' ? actRes.value : []
+        const stats = statsRes.status === 'fulfilled' ? statsRes.value : null
+        const tradedCount = stats?.trades ?? 0
         const redemptions = redemptRes.status === 'fulfilled' ? redemptRes.value : []
         const freshProfile = profileRes.status === 'fulfilled' ? profileRes.value : null
 
@@ -151,8 +150,8 @@ export default async function handler(
         const joinedAt =
           (cachedProfile?.createdAt && cachedProfile.createdAt > 0)
             ? cachedProfile.createdAt
-            : earliestActivity.length > 0
-              ? earliestActivity[0].timestamp
+            : stats?.joinedAt && stats.joinedAt > 0
+              ? stats.joinedAt
               : trades.length > 0
                 ? Math.min(...trades.map((t) => t.timestamp))
                 : Date.now()

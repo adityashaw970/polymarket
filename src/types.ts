@@ -25,6 +25,22 @@ export interface GammaMarket {
   tags: string[];
   events: GammaEvent[];
   minTickSize?: number;
+  /** Structured Gamma sub-market label (e.g. "Map 1 Winner", "Team Falcons (-1.5)"). */
+  groupItemTitle?: string;
+  /** Gamma sports market classification (e.g. "moneyline", "spreads", "totals"). */
+  sportsMarketType?: string;
+  /** UMA optimistic oracle resolution status ("proposed", "resolved", "disputed", etc.). */
+  umaResolutionStatus?: string;
+  /** Structured numeric handicap / total line when provided by Gamma. */
+  line?: number;
+  /** Scheduled game start timestamp (ISO) for sports/esports markets. */
+  gameStartTime?: string;
+  /** Live in-play marketable order delay in seconds (0 for pre-match / non-sports). */
+  secondsDelay?: number;
+  /** Market taker fee rate in basis points when exposed by Gamma/CLOB metadata. */
+  feeRateBps?: number;
+  /** Whether this market is part of a NegRisk multi-outcome adapter. */
+  negRisk?: boolean;
 }
 
 export interface GammaEvent {
@@ -42,6 +58,12 @@ export interface GammaEvent {
   endDate: string;
   tags: string[];
   groupedMarkets: GammaMarket[];
+  live?: boolean;
+  ended?: boolean;
+  score?: string | null;
+  period?: string | null;
+  elapsed?: string | null;
+  gameId?: number | null;
 }
 
 // ============================================================================
@@ -67,6 +89,9 @@ export interface UserPosition {
   mergeable: boolean;
   resolveTime: string;
   asset?: string;
+  status?: string;
+  realizedPnl?: number;
+  totalCostUsdc?: number;
 }
 
 export interface UserTrade {

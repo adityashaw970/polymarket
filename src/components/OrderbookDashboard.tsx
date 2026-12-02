@@ -2,8 +2,24 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LiveOrderbookResponse, LiveMarketData } from '../../pages/api/live-orderbook'
-import { TopHoldersResponse } from '../../pages/api/top-holders'
-import SignalPanel from './SignalPanel'
+import type { TopHoldersResponse, TopHolder } from '../../pages/api/top-holders'
+import { OrderbookGraph } from './OrderbookGraph'
+import { LiveProbabilityCurve } from './LiveProbabilityCurve'
+import { WhaleAlertPanel } from './WhaleAlertPanel'
+import { EsportsStreamPlayer, type StreamSourceItem, type LiveMatchTelemetry } from './EsportsStreamPlayer'
+import { usePolymarketLiveStream, type LiveTradeTick } from '../hooks/usePolymarketLiveStream'
+import { usePolymarketSportsStream } from '../hooks/usePolymarketSportsStream'
+import { useBo3LiveStream } from '../hooks/useBo3LiveStream'
+import { useLiveQuantDecision, type LiveRobustStats } from '../hooks/useLiveQuantDecision'
+import type { EdgeDetectorResult } from '../engines/edge-detector'
+import type { EventReactionWindow } from '../engines/quant-alpha'
+import type { MarkoutSummary } from '../engines/markouts'
+import type { FeedLagStats } from '../engines/feed-lag'
+import type { TruthEstimate } from '../engines/truth-engine'
+import type { PriceDriversReport } from '../engines/factor-attribution'
+import type { BehaviouralBiasReport } from '../engines/behavioural-biases'
+import type { NegRiskConsistencyReport } from '../engines/cross-venue-negrisk'
+import type { MakerQuotePlan } from '../engines/market-maker'
 import { OrderBookAnalytics } from '../types'
 import { APIResponse } from '../types'
 
@@ -22,16 +38,6 @@ function fmtUsd(n: number | null | undefined): string {
   if (Math.abs(n) >= 1_000_000) return `$${(n / 1_000_000).toFixed(1)}M`
   if (Math.abs(n) >= 1_000) return `$${(n / 1_000).toFixed(1)}K`
   return `$${n.toFixed(0)}`
-}
-function fmtNum(n: number | null | undefined, dec = 0): string {
-  if (n == null || !Number.isFinite(n)) return '—'
-  if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (Math.abs(n) >= 1_000) return `${(n / 1_000).toFixed(1)}K`
-  return n.toFixed(dec)
-}
-
-function clamp(v: number, lo: number, hi: number) {
-  return Math.max(lo, Math.min(hi, v))
 }
 
 // ── Pulse dot ─────────────────────────────────────────────────────────────────
@@ -97,89 +103,6 @@ function SectionTitle({ children, icon }: { children: React.ReactNode; icon?: st
   )
 }
 
-// ── Imbalance bar ─────────────────────────────────────────────────────────────
-function ImbalanceBar({ imbalance }: { imbalance: number }) {
-  const bidPct = clamp(((imbalance + 1) / 2) * 100, 2, 98)
-  const askPct = 100 - bidPct
-  return (
-    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
-      <div className="flex items-center justify-between mb-2">
-        <span className="text-xs uppercase tracking-widest text-slate-400 font-semibold">Bid/Ask Imbalance</span>
-        <span className={`text-sm font-bold font-mono ${imbalance > 0 ? 'text-emerald-300' : 'text-rose-400'}`}>
-          {imbalance > 0 ? '+' : ''}{(imbalance * 100).toFixed(1)}%
-        </span>
-      </div>
-      <div className="flex h-5 rounded-full overflow-hidden gap-px">
-        <div
-          className="bg-linear-to-r from-emerald-500/70 to-emerald-400/40 transition-all duration-700 rounded-l-full"
-          style={{ width: `${bidPct}%` }}
-        />
-        <div
-          className="bg-linear-to-r from-rose-400/40 to-rose-500/70 transition-all duration-700 rounded-r-full"
-          style={{ width: `${askPct}%` }}
-        />
-      </div>
-      <div className="flex justify-between mt-2 text-xs font-semibold">
-        <span className="text-emerald-400">▲ Bids {bidPct.toFixed(0)}%</span>
-        <span className="text-rose-400">Asks {askPct.toFixed(0)}% ▼</span>
-      </div>
-    </div>
-  )
-}
-
-// ── Depth chart ───────────────────────────────────────────────────────────────
-function DepthChart({
-  bids,
-  asks,
-}: {
-  bids: { price: number; size: number }[]
-  asks: { price: number; size: number }[]
-}) {
-  const maxBid = Math.max(...bids.map(b => b.size), 1)
-  const maxAsk = Math.max(...asks.map(a => a.size), 1)
-  const maxSize = Math.max(maxBid, maxAsk)
-
-  return (
-    <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4">
-      <div className="text-xs uppercase tracking-widest text-slate-400 font-bold mb-3">Market Depth</div>
-      <div className="flex gap-4">
-        {/* Bids */}
-        <div className="flex-1 space-y-1">
-          <div className="text-xs text-emerald-400 font-bold mb-1.5 uppercase tracking-wider">▲ Bids</div>
-          {bids.slice(0, 8).map((level, i) => (
-            <div key={i} className="flex items-center gap-2 text-xs">
-              <span className="w-14 text-right font-mono text-emerald-400 shrink-0 font-semibold">{fmt(level.price, 3)}</span>
-              <div className="flex-1 h-4 rounded-sm overflow-hidden bg-white/3">
-                <div
-                  className="h-full rounded-sm bg-emerald-400/40 transition-all duration-500"
-                  style={{ width: `${(level.size / maxSize) * 100}%` }}
-                />
-              </div>
-              <span className="w-12 text-right font-mono text-slate-300 shrink-0">{fmtNum(level.size, 0)}</span>
-            </div>
-          ))}
-        </div>
-        {/* Asks */}
-        <div className="flex-1 space-y-1">
-          <div className="text-xs text-rose-400 font-bold mb-1.5 uppercase tracking-wider">▼ Asks</div>
-          {asks.slice(0, 8).map((level, i) => (
-            <div key={i} className="flex items-center gap-2 text-xs">
-              <span className="w-12 font-mono text-slate-300 shrink-0">{fmtNum(level.size, 0)}</span>
-              <div className="flex-1 h-4 rounded-sm overflow-hidden bg-white/3">
-                <div
-                  className="h-full rounded-sm bg-rose-400/40 transition-all duration-500"
-                  style={{ width: `${(level.size / maxSize) * 100}%` }}
-                />
-              </div>
-              <span className="w-14 font-mono text-rose-400 shrink-0 font-semibold">{fmt(level.price, 3)}</span>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  )
-}
-
 // ── Cost ladder ───────────────────────────────────────────────────────────────
 /**
  * What it costs to get in and back out at each size.
@@ -241,244 +164,954 @@ function CostLadder({ a }: { a: OrderBookAnalytics }) {
   )
 }
 
-// ── Full analytics panel ───────────────────────────────────────────────────────
-function AnalyticsPanel({
-  a,
-  bids,
-  asks,
+// ── Live 50ms Execution & Latency Trigger Terminal ────────────────────────────
+function LiveExecutionTerminal({
   outcomeName,
-  allTokens,
+  edge,
+  reactionWindow,
+  markoutSummary,
+  feedLag,
+  truthEstimate,
+  sessionHitRate,
+  sessionSamples,
+  bankrollUsd,
+  maxTradeUsd,
+  onChangeBankroll,
+  onChangeMaxTrade,
 }: {
-  a: OrderBookAnalytics
-  bids: { price: number; size: number }[]
-  asks: { price: number; size: number }[]
   outcomeName: string
-  allTokens: { outcomeName: string; analytics: OrderBookAnalytics | null }[]
+  edge: EdgeDetectorResult | null
+  reactionWindow: EventReactionWindow | null
+  markoutSummary?: MarkoutSummary | null
+  feedLag?: FeedLagStats | null
+  truthEstimate?: TruthEstimate | null
+  sessionHitRate: number | null
+  sessionSamples: number
+  bankrollUsd: number
+  maxTradeUsd: number
+  onChangeBankroll: (v: number) => void
+  onChangeMaxTrade: (v: number) => void
 }) {
-  // Aggregate whale orders across ALL outcomes so the user sees the complete picture
-  const combinedWhaleOrders = React.useMemo(() => {
-    const all: { side: string; size: number; price: number; modifiedZ: number; sizeVsMedian: number; outcomeName: string }[] = []
-    for (const token of allTokens) {
-      if (!token.analytics) continue
-      for (const w of token.analytics.whaleOrders) {
-        all.push({ ...w, outcomeName: token.outcomeName })
-      }
+  if (!edge) return null
+  const exec = edge.execution
+  const isBuy = exec.direction === 'BUY'
+  const isSell = exec.direction === 'SELL'
+
+  const windowBadge = (() => {
+    if (!reactionWindow) return null
+    switch (reactionWindow.state) {
+      case 'SNIPE_OPEN':
+        return {
+          cls: 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 animate-pulse',
+          label: `⚡ SNIPE WINDOW OPEN${reactionWindow.msSinceEvent != null ? ` · ${(reactionWindow.msSinceEvent / 1000).toFixed(1)}s` : ''}`,
+        }
+      case 'MAKERS_FADED':
+        return {
+          cls: 'border-amber-400/45 bg-amber-500/15 text-amber-200',
+          label: '🛡 MAKERS FADED — POST PASSIVE',
+        }
+      case 'MODEL_EDGE':
+        if (truthEstimate && !truthEstimate.dislocationAuthorized) {
+          return {
+            cls: 'border-amber-400/40 bg-amber-500/15 text-amber-200',
+            label: `⚠ UNVERIFIED MODEL Δ (+${reactionWindow.edgeCents.toFixed(1)}¢)`,
+          }
+        }
+        if (feedLag?.status === 'BOOK_LEADS') {
+          return {
+            cls: 'border-amber-400/40 bg-amber-500/15 text-amber-200',
+            label: `⚠ MODEL LAGS BOOK (+${reactionWindow.edgeCents.toFixed(1)}¢)`,
+          }
+        }
+        return {
+          cls: 'border-sky-400/40 bg-sky-500/15 text-sky-200',
+          label: `🎯 MODEL DISLOCATION (+${reactionWindow.edgeCents.toFixed(1)}¢)`,
+        }
+      case 'PRICED_IN':
+        return {
+          cls: 'border-slate-500/30 bg-slate-500/15 text-slate-300',
+          label: '✓ PRICED INTO BOOK',
+        }
+      default:
+        return {
+          cls: 'border-white/10 bg-white/5 text-slate-400',
+          label: '— MONITORING TAPE',
+        }
     }
-    // Biggest multiple of the median first
-    return all.sort((a, b) => b.modifiedZ - a.modifiedZ)
-  }, [allTokens])
+  })()
+
   return (
-    <div className="space-y-4">
-      {/* Header row */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-        <MetricCard label="Best Bid" value={fmt(a.bestBid, 4)} tone="green" icon="🟢" large />
-        <MetricCard label="Best Ask" value={fmt(a.bestAsk, 4)} tone="red" icon="🔴" large />
-        <MetricCard label="Spread" value={`${fmt(a.spread, 4)}`} sub={`${fmt(a.spreadPercent, 2)}%`} icon="↔" />
-        <MetricCard label="Midpoint" value={fmt(a.midpoint, 4)} tone="sky" icon="◎" />
+    <div
+      className={`rounded-2xl border p-4 shadow-xl space-y-3 ${
+        isBuy
+          ? 'border-emerald-400/40 bg-linear-to-r from-emerald-500/12 via-white/3 to-transparent'
+          : isSell
+            ? 'border-rose-400/40 bg-linear-to-r from-rose-500/12 via-white/3 to-transparent'
+            : 'border-white/10 bg-white/3'
+      }`}
+    >
+      {/* Top row: Verdict + Timing Window + Bankroll Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[10px] uppercase tracking-[0.2em] text-slate-400 font-bold">
+            Live Verdict · <span className="text-sky-300">{outcomeName}</span>
+          </span>
+          <span
+            className={`px-3 py-1 rounded-lg border font-mono text-xs font-black tracking-wider ${
+              isBuy
+                ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-200'
+                : isSell
+                  ? 'border-rose-400/50 bg-rose-500/25 text-rose-200'
+                  : 'border-slate-500/30 bg-slate-500/15 text-slate-300'
+            }`}
+          >
+            {exec.action.replace('_', ' ')}
+          </span>
+          {exec.action !== 'NO_TRADE' && (
+            <span className="font-mono text-base font-black text-white">
+              @ {(exec.targetPrice * 100).toFixed(1)}¢
+            </span>
+          )}
+          {exec.route === 'COMPLEMENT' && (
+            <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-violet-500/20 border border-violet-400/35 text-violet-200">
+              VIA COMPLEMENT (NO)
+            </span>
+          )}
+          {windowBadge && (
+            <span className={`text-[10px] font-mono font-bold px-2.5 py-0.5 rounded-full border ${windowBadge.cls}`}>
+              {windowBadge.label}
+            </span>
+          )}
+          {exec.feeRateBps != null && (
+            <span
+              className="text-[10px] font-mono px-2 py-0.5 rounded border border-white/10 bg-white/5 text-slate-300"
+              title="Polymarket quadratic taker fee rate: fee = shares * feeRate * p * (1 - p)"
+            >
+              {exec.feeRateBps > 0 ? `Fee ${(exec.feeRateBps / 100).toFixed(1)}%` : '0% Fee'}
+            </span>
+          )}
+          {(exec.secondsDelay ?? 0) > 0 && (
+            <span
+              className="text-[10px] font-mono font-bold px-2 py-0.5 rounded border border-amber-400/40 bg-amber-500/15 text-amber-200"
+              title="In-play marketable order delay locks takers while makers can cancel"
+            >
+              ⏱ Delay {exec.secondsDelay}s
+            </span>
+          )}
+          {exec.displayedPriceMode === 'LAST_TRADE' && (
+            <span
+              className="text-[10px] font-mono font-bold px-2 py-0.5 rounded border border-rose-400/40 bg-rose-500/15 text-rose-200"
+              title="Spread > 10¢: Polymarket public chart displays Last Trade instead of Midpoint (chart-paint risk)"
+            >
+              Chart: Last Trade (&gt;10¢ spread)
+            </span>
+          )}
+          {feedLag && (
+            <span
+              className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
+                feedLag.status === 'FEED_LEADS'
+                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 font-bold'
+                  : feedLag.status === 'BOOK_LEADS'
+                    ? 'border-rose-400/40 bg-rose-500/15 text-rose-200 font-bold'
+                    : feedLag.status === 'SYNCED'
+                      ? 'border-sky-400/35 bg-sky-500/15 text-sky-200'
+                      : 'border-white/10 bg-white/5 text-slate-400'
+              }`}
+              title="Measured lag between live score-feed updates and CLOB midpoint jumps (t_book - t_feed)"
+            >
+              {feedLag.badgeText}
+            </span>
+          )}
+          {truthEstimate && (
+            <span
+              className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
+                truthEstimate.regime === 'EVENT_SHOCK'
+                  ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
+                  : truthEstimate.regime === 'SETTLING' || truthEstimate.regime === 'RESOLVED'
+                    ? 'border-slate-500/35 bg-slate-500/15 text-slate-300'
+                    : truthEstimate.regime === 'LIVE_CALM'
+                      ? 'border-emerald-400/35 bg-emerald-500/12 text-emerald-200'
+                      : 'border-sky-400/30 bg-sky-500/12 text-sky-200'
+              }`}
+              title={truthEstimate.regimeReason}
+            >
+              {truthEstimate.regime.replace('_', ' ')}
+            </span>
+          )}
+        </div>
+
+        {/* Inline Quarter-Kelly sizing inputs + Live Session Hit Rate */}
+        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+          {sessionSamples > 0 && sessionHitRate != null && (
+            <span
+              className={`px-2 py-0.5 rounded border ${
+                sessionHitRate >= 55
+                  ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-amber-400/30 bg-amber-500/10 text-amber-300'
+              }`}
+              title="Real in-session 10-30s directional lead-lag accuracy on this match"
+            >
+              Lead Hit {sessionHitRate.toFixed(0)}% ({sessionSamples})
+            </span>
+          )}
+          <label className="flex items-center gap-1 text-slate-400 bg-black/25 px-2 py-1 rounded-lg border border-white/8">
+            <span>Bankroll $</span>
+            <input
+              type="number"
+              min={25}
+              max={100000}
+              step={25}
+              value={bankrollUsd}
+              onChange={(e) => onChangeBankroll(Math.max(25, Number(e.target.value) || 250))}
+              className="w-16 bg-transparent text-white font-bold focus:outline-none text-right"
+            />
+          </label>
+          <label className="flex items-center gap-1 text-slate-400 bg-black/25 px-2 py-1 rounded-lg border border-white/8">
+            <span>Max $</span>
+            <input
+              type="number"
+              min={5}
+              max={25000}
+              step={5}
+              value={maxTradeUsd}
+              onChange={(e) => onChangeMaxTrade(Math.max(5, Number(e.target.value) || 50))}
+              className="w-14 bg-transparent text-white font-bold focus:outline-none text-right"
+            />
+          </label>
+        </div>
       </div>
 
-      {/* Imbalance */}
-      <ImbalanceBar imbalance={a.bidAskImbalance} />
-
-      {/* Depth chart */}
-      {bids.length > 0 && asks.length > 0 && <DepthChart bids={bids} asks={asks} />}
-
-      {/* Order flow */}
-      <SectionTitle icon="📊">Order Flow</SectionTitle>
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-        <MetricCard
-          label="Net Flow"
-          value={fmtUsd(a.netOrderFlow)}
-          tone={a.netOrderFlow > 0 ? 'green' : 'red'}
-          icon={a.netOrderFlow > 0 ? '🟢' : '🔴'}
-        />
-        <MetricCard label="Buy Volume" value={fmtUsd(a.buyVolume)} tone="green" icon="📈" />
-        <MetricCard label="Sell Volume" value={fmtUsd(a.sellVolume)} tone="red" icon="📉" />
-        <MetricCard
-          label="Trades"
-          value={fmtNum(a.tradeCount, 0)}
-          sub={`${a.tradesLastMinute} in last 60s · avg ${fmtNum(a.avgTradeSize, 1)} shares`}
-        />
-      </div>
-
-      {/* Cost to trade */}
-      <SectionTitle icon="💸">Cost to Trade</SectionTitle>
-      <CostLadder a={a} />
-
-      {/* Book depth */}
-      <SectionTitle icon="🔍">Book Depth</SectionTitle>
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-        <MetricCard
-          label="Real Bid Depth"
-          value={fmtUsd(a.realBidDepthUsd)}
-          sub={`${a.bidLevels} levels`}
-          tone="green"
-          icon="▲"
-        />
-        <MetricCard
-          label="Real Ask Depth"
-          value={fmtUsd(a.realAskDepthUsd)}
-          sub={`${a.askLevels} levels`}
-          tone="red"
-          icon="▼"
-        />
-        <MetricCard label="Total Bid Size" value={fmtNum(a.totalBidSize, 0)} sub="shares, all levels" tone="green" />
-        <MetricCard label="Total Ask Size" value={fmtNum(a.totalAskSize, 0)} sub="shares, all levels" tone="red" />
-      </div>
-      <div className="text-[10px] leading-snug text-slate-600 -mt-1">
-        Real depth counts only top-10 levels above the phantom floor — the same filter the signal
-        gate uses, so this panel and the gate cannot disagree about how deep the book is.
-      </div>
-
-      {/* Whale activity — combined view across ALL outcomes */}
-      <SectionTitle icon="🐋">Whale Activity</SectionTitle>
-      <div className="grid sm:grid-cols-2 gap-3">
-        {/* Sample-size gate for the selected token */}
-        <div className="rounded-xl border border-white/7 bg-linear-to-br from-white/4 to-transparent p-4 space-y-2.5">
-          <div className="text-xs text-slate-400 font-bold uppercase tracking-widest">
-            Tape — <span className="text-sky-300">{outcomeName}</span>
+      {/* Action Metrics Grid */}
+      <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 font-mono">
+        <div className="rounded-xl border border-white/7 bg-black/25 px-3 py-2">
+          <div className="text-[9px] uppercase tracking-wider text-slate-500">
+            {truthEstimate ? 'Truth Fair (80% CI)' : 'Fair Value'}
           </div>
-          {a.whaleGateReason ? (
-            <div className="flex items-start gap-1.5 text-xs leading-relaxed text-amber-300/80">
-              <span className="shrink-0">⚠</span>
-              <span>{a.whaleGateReason}</span>
+          <div className="text-sm font-bold text-purple-300">{(exec.fairProb * 100).toFixed(1)}¢</div>
+          {truthEstimate && (
+            <div className="text-[9px] text-slate-400">
+              ±{truthEstimate.sigmaCents.toFixed(1)}¢ [{(truthEstimate.ci80[0] * 100).toFixed(0)}–{(truthEstimate.ci80[1] * 100).toFixed(0)}¢]
             </div>
+          )}
+        </div>
+        <div className="rounded-xl border border-white/7 bg-black/25 px-3 py-2">
+          <div className="text-[9px] uppercase tracking-wider text-slate-500">Exec VWAP</div>
+          <div className="text-sm font-bold text-white">
+            {(exec.executableVwap * 100).toFixed(1)}¢
+            {exec.slippageCents > 0.05 && (
+              <span className="text-[10px] text-amber-300 ml-1">(+{exec.slippageCents.toFixed(1)}¢)</span>
+            )}
+          </div>
+        </div>
+        <div className="rounded-xl border border-white/7 bg-black/25 px-3 py-2">
+          <div className="text-[9px] uppercase tracking-wider text-slate-500">Net Edge</div>
+          <div
+            className={`text-sm font-bold ${
+              exec.netEdgeCents >= 1.5 ? 'text-emerald-300' : exec.netEdgeCents > 0 ? 'text-amber-300' : 'text-slate-500'
+            }`}
+          >
+            {exec.netEdgeCents >= 0 ? '+' : ''}{exec.netEdgeCents.toFixed(2)}¢
+          </div>
+        </div>
+        <div className="rounded-xl border border-white/7 bg-black/25 px-3 py-2">
+          <div className="text-[9px] uppercase tracking-wider text-slate-500">Quarter-Kelly</div>
+          <div className="text-sm font-bold text-sky-300">
+            {exec.recommendedUsd > 0 ? `$${exec.recommendedUsd}` : '—'}
+          </div>
+          <div className="text-[9px] text-slate-500">Touch ${exec.fillableNearTouchUsd.toFixed(0)}</div>
+        </div>
+        <div className="rounded-xl border border-white/7 bg-black/25 px-3 py-2">
+          <div className="text-[9px] uppercase tracking-wider text-slate-500">Target / Stop</div>
+          <div className="text-xs font-bold text-slate-200">
+            {exec.takeProfitPrice != null ? `${(exec.takeProfitPrice * 100).toFixed(1)}¢` : '—'}
+            <span className="text-slate-500"> / </span>
+            <span className="text-rose-300">
+              {exec.invalidationPrice != null ? `${(exec.invalidationPrice * 100).toFixed(1)}¢` : '—'}
+            </span>
+          </div>
+        </div>
+        <div className="rounded-xl border border-white/7 bg-black/25 px-3 py-2">
+          <div className="text-[9px] uppercase tracking-wider text-slate-500">Toxicity Gate</div>
+          {markoutSummary?.available ? (
+            <>
+              <div
+                className={`text-xs font-bold ${
+                  exec.vpinRegime === 'TOXIC_TAKER_ONLY' || exec.vpinRegime === 'CHAOS_STAND_ASIDE'
+                    ? 'text-rose-300'
+                    : exec.vpinRegime === 'CALM_MAKER'
+                      ? 'text-emerald-300'
+                      : 'text-amber-300'
+                }`}
+              >
+                {exec.vpinRegime.replace(/_/g, ' ')}
+              </div>
+              <div className="text-[9px] text-slate-500">
+                {markoutSummary.primaryHorizon} mk {markoutSummary.primaryMeanCents >= 0 ? '+' : ''}
+                {markoutSummary.primaryMeanCents.toFixed(2)}¢ · P{markoutSummary.toxicityPercentile.toFixed(0)}
+              </div>
+            </>
+          ) : markoutSummary ? (
+            <>
+              <div className="text-xs font-bold text-slate-300">WARMING UP</div>
+              <div className="text-[9px] text-slate-500">
+                {markoutSummary.totalScoredPrimary}/4 fills scored
+              </div>
+            </>
           ) : (
             <>
-              <div className="flex items-baseline gap-2">
-                <span className="text-2xl font-black font-mono text-amber-300">{a.whaleActivity}%</span>
-                <span className="text-xs text-slate-400 leading-tight">of tape volume done by outlier-sized trades</span>
+              <div
+                className={`text-xs font-bold ${
+                  exec.vpinRegime === 'TOXIC_TAKER_ONLY' || exec.vpinRegime === 'CHAOS_STAND_ASIDE'
+                    ? 'text-rose-300'
+                    : exec.vpinRegime === 'CALM_MAKER'
+                      ? 'text-emerald-300'
+                      : 'text-amber-300'
+                }`}
+              >
+                {exec.vpinRegime.replace(/_/g, ' ')}
               </div>
-              <div className="text-xs text-slate-500 font-mono">
-                {a.whaleOrders.length} outlier{a.whaleOrders.length === 1 ? '' : 's'} over {a.whaleSampleSize} trades
-              </div>
-              <div className="text-[10px] leading-snug text-slate-600">
-                Ranked by modified z — (size − median) / (1.4826 × MAD) — so the largest trade is not
-                part of the baseline it gets measured against, and the score is a plain volume share.
-              </div>
+              <div className="text-[9px] text-slate-500">VPIN {(edge.vpin * 100).toFixed(0)}%</div>
             </>
           )}
         </div>
+      </div>
 
-        {/* Combined whale orders across ALL outcomes */}
-        <div className={`rounded-xl border p-4 ${
-          combinedWhaleOrders.length > 0
-            ? 'border-amber-400/15 bg-amber-400/4'
-            : 'border-white/7 bg-linear-to-br from-white/4 to-transparent'
-        }`}>
-          <div className="flex items-center gap-2 mb-3">
-            <span className="text-lg">🐋</span>
-            <span className="text-sm font-bold uppercase tracking-widest text-amber-300">All Whale Orders</span>
-            <span className="text-xs px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 font-bold font-mono border border-amber-400/30">
-              {combinedWhaleOrders.length}
+      {/* Rationale + Truth Sources + Latency Context */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300 pt-1 border-t border-white/6">
+        <span>{exec.rationale}</span>
+        <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono">
+          {truthEstimate && truthEstimate.sources.length > 0 && (
+            <span className="text-purple-300/85">
+              Truth:{' '}
+              {truthEstimate.sources
+                .slice(0, 3)
+                .map((s) => `${s.name.replace('_', ' ')} ${(s.weight * 100).toFixed(0)}%`)
+                .join(' · ')}
             </span>
-            <span className="ml-auto text-[10px] text-slate-500 font-medium">across all outcomes</span>
-          </div>
-
-          {combinedWhaleOrders.length === 0 ? (
-            <div className="text-sm text-slate-500 italic">No significant whale orders detected</div>
-          ) : (
-            <div className="space-y-2">
-              {combinedWhaleOrders.slice(0, 8).map((w, i) => {
-                const isBuy = w.side === 'BUY'
-                const dollarVal = w.size * w.price
-                return (
-                  <div
-                    key={i}
-                    className={`flex items-center gap-3 rounded-xl px-3 py-3 border ${
-                      isBuy
-                        ? 'bg-emerald-500/10 border-emerald-500/25'
-                        : 'bg-rose-500/10 border-rose-500/25'
-                    }`}
-                  >
-                    {/* LEFT: Side + Outcome — the core "which side" answer */}
-                    <div className="shrink-0 min-w-22.5">
-                      <div className={`inline-flex items-center gap-1.5 text-sm font-black px-2.5 py-1 rounded-lg ${
-                        isBuy
-                          ? 'bg-emerald-500/30 text-emerald-200 border border-emerald-400/50'
-                          : 'bg-rose-500/30 text-rose-200 border border-rose-400/50'
-                      }`}>
-                        {isBuy ? '▲' : '▼'} {w.side}
-                      </div>
-                      {/* Outcome pill — THIS is the answer to "which side" */}
-                      <div className={`mt-1.5 text-xs font-bold px-2 py-0.5 rounded-md w-fit ${
-                        isBuy
-                          ? 'bg-emerald-900/50 text-emerald-300 border border-emerald-500/30'
-                          : 'bg-rose-900/50 text-rose-300 border border-rose-500/30'
-                      }`}>
-                        {w.outcomeName}
-                      </div>
-                    </div>
-
-                    {/* CENTER: Size + Price */}
-                    <div className="flex-1 min-w-0">
-                      <div className={`text-sm font-bold font-mono ${
-                        isBuy ? 'text-emerald-200' : 'text-rose-200'
-                      }`}>
-                        {fmtNum(w.size, 0)}
-                        <span className="text-xs font-normal opacity-60 ml-1">shares</span>
-                      </div>
-                      <div className="text-xs text-slate-400 mt-0.5 font-mono">
-                        @ {fmt(w.price, 4)} · <span className="text-white font-semibold">{fmtUsd(dollarVal)}</span>
-                      </div>
-                    </div>
-
-                    {/* RIGHT: size vs the typical trade on this tape */}
-                    <div className="text-right shrink-0">
-                      <div className="text-sm font-bold text-amber-300 font-mono">{fmt(w.sizeVsMedian, 1)}×</div>
-                      <div className="text-[10px] text-slate-500">median · z {fmt(w.modifiedZ, 1)}</div>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
+          )}
+          {reactionWindow && reactionWindow.state !== 'IDLE' && (
+            <span className="text-sky-300">{reactionWindow.detail}</span>
           )}
         </div>
       </div>
+    </div>
+  )
+}
 
-      {/* Liquidity */}
-      <SectionTitle icon="💧">Liquidity</SectionTitle>
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+// ── Streamlined Microstructure Alpha & Execution Cost Panel ───────────────────
+function MicrostructureAlphaPanel({
+  a,
+  edge,
+  cancelSkew = 0,
+  markoutSummary,
+  robustStats,
+  priceDrivers,
+  makerPlan,
+  negRiskReport,
+  behaviouralBias,
+  debugMode = false,
+}: {
+  a: OrderBookAnalytics
+  edge: EdgeDetectorResult | null
+  cancelSkew?: number
+  markoutSummary?: MarkoutSummary | null
+  robustStats?: LiveRobustStats | null
+  priceDrivers?: PriceDriversReport | null
+  makerPlan?: MakerQuotePlan | null
+  negRiskReport?: NegRiskConsistencyReport | null
+  behaviouralBias?: BehaviouralBiasReport | null
+  debugMode?: boolean
+}) {
+  const [showDiagnostics, setShowDiagnostics] = useState(false)
+  const showFeatureHealth = showDiagnostics || debugMode
+  const admittedCount =
+    priceDrivers?.allFeatureHealth.filter((f) => f.status === 'ADMITTED').length ?? 0
+
+  const ofiTerm = edge?.terms.find((t) => t.name === 'bookPressureGradient')
+  const hawkesTerm = edge?.terms.find((t) => t.name === 'tradeArrivalIntensity')
+  const kyleTerm = edge?.terms.find((t) => t.name === 'priceVolumeDivergence')
+
+  const bidSpoofScore = edge?.bidSpoofScore ?? 0
+  const askSpoofScore = edge?.askSpoofScore ?? 0
+  const absorptionDir = edge?.absorption.direction ?? 'NONE'
+  const spoofMax = Math.max(bidSpoofScore, askSpoofScore)
+  const makerPullSide = robustStats && robustStats.makerPullSide !== 'NONE' ? robustStats.makerPullSide : null
+
+  const spoofLabel =
+    spoofMax >= 0.45
+      ? bidSpoofScore >= askSpoofScore
+        ? 'BID SPOOF TRAP'
+        : 'ASK SPOOF TRAP'
+      : makerPullSide
+        ? `MAKER PULL (${makerPullSide})`
+        : absorptionDir !== 'NONE'
+          ? `${absorptionDir} ICEBERG`
+          : 'CLEAN BOOK'
+
+  const ofiVal = ofiTerm?.available ? ofiTerm.value : 0
+  const hawkesVal = hawkesTerm?.available ? hawkesTerm.value : 0
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-2">
+        <SectionTitle icon="🔬">Live Microstructure & Liquidity</SectionTitle>
+        {(priceDrivers || edge) && (
+          <button
+            onClick={() => setShowDiagnostics((s) => !s)}
+            className="mb-4 text-[11px] font-mono px-2.5 py-1 rounded-lg border border-white/10 bg-white/4 text-slate-300 hover:text-white hover:bg-white/8 cursor-pointer transition shrink-0"
+          >
+            {showFeatureHealth
+              ? 'Hide Feature Health ▲'
+              : `Feature Health (${admittedCount}/7) ▼`}
+          </button>
+        )}
+      </div>
+
+      {/* 4 Non-Redundant Institutional Alpha Gauges */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         <MetricCard
-          label="Round Trip $100"
-          value={a.roundTripCents100 == null ? 'UNTRADEABLE' : `${fmt(a.roundTripCents100, 2)}¢`}
-          sub={a.roundTripCents100 == null ? '$100 cannot round-trip' : 'in + out, vs fair value'}
-          tone={
-            a.roundTripCents100 == null ? 'red'
-              : a.roundTripCents100 <= 1.5 ? 'green'
-              : a.roundTripCents100 <= 4 ? 'amber' : 'red'
+          label="Spoof-Adj L1–L5 OFI"
+          value={
+            robustStats
+              ? `OFI z ${robustStats.ofiZScore >= 0 ? '+' : ''}${robustStats.ofiZScore.toFixed(2)}`
+              : ofiTerm?.available
+                ? `${ofiVal >= 0 ? '+' : ''}${(ofiVal * 100).toFixed(0)}%`
+                : '—'
           }
-          icon="🔁"
+          sub={
+            robustStats
+              ? `Micro ${robustStats.microMinusMidCents >= 0 ? '+' : ''}${robustStats.microMinusMidCents.toFixed(2)}¢ · Trust ${(robustStats.trust * 100).toFixed(0)}% · Farm ${(robustStats.rewardFarmShare * 100).toFixed(0)}%`
+              : Math.abs(cancelSkew) >= 0.15
+                ? `${cancelSkew > 0 ? 'Asks pulling' : 'Bids pulling'} (${(cancelSkew * 100).toFixed(0)}%)`
+                : ofiTerm?.detail ?? 'Awaiting book deltas'
+          }
+          tone={
+            robustStats
+              ? !robustStats.trusted
+                ? 'amber'
+                : robustStats.ofiZScore > 1.2 || robustStats.robustImbalance > 0.15
+                  ? 'green'
+                  : robustStats.ofiZScore < -1.2 || robustStats.robustImbalance < -0.15
+                    ? 'red'
+                    : 'neutral'
+              : ofiVal > 0.15
+                ? 'green'
+                : ofiVal < -0.15
+                  ? 'red'
+                  : 'neutral'
+          }
+          icon={
+            (robustStats ? robustStats.ofiZScore : ofiVal) > 0.15
+              ? '🟢'
+              : (robustStats ? robustStats.ofiZScore : ofiVal) < -0.15
+                ? '🔴'
+                : '⚖️'
+          }
         />
         <MetricCard
-          label="Max Tradeable"
-          value={a.maxTradeableUsd > 0 ? fmtUsd(a.maxTradeableUsd) : 'NONE'}
-          sub="largest rung that fills"
-          tone={a.maxTradeableUsd >= 1000 ? 'green' : a.maxTradeableUsd > 0 ? 'amber' : 'red'}
-          icon="📐"
+          label="5s / 30s Markout Toxicity"
+          value={
+            markoutSummary?.available
+              ? `${markoutSummary.primaryMeanCents >= 0 ? '+' : ''}${markoutSummary.primaryMeanCents.toFixed(2)}¢`
+              : 'Warming up'
+          }
+          sub={
+            markoutSummary?.available
+              ? `${markoutSummary.primaryHorizon} · P${markoutSummary.toxicityPercentile.toFixed(0)} · AS ${markoutSummary.adverseSelectionCents.toFixed(2)}¢ (${markoutSummary.totalScoredPrimary} fills)`
+              : `Scoring 5s/30s trade markouts (${markoutSummary?.totalScoredPrimary ?? 0}/4)`
+          }
+          tone={
+            !markoutSummary?.available
+              ? 'neutral'
+              : markoutSummary.primaryMeanCents >= 0.6
+                ? 'red'
+                : markoutSummary.primaryMeanCents <= 0.1
+                  ? 'green'
+                  : 'amber'
+          }
+          icon="⚡"
         />
         <MetricCard
-          label="Liquidity Trend"
-          value={a.liquidityChange > 5 ? 'IMPROVING' : a.liquidityChange < -5 ? 'DETERIORATING' : 'STABLE'}
-          sub={`${a.liquidityChange >= 0 ? '+' : ''}${fmt(a.liquidityChange, 1)}% vs prev`}
-          tone={a.liquidityChange > 5 ? 'green' : a.liquidityChange < -5 ? 'red' : 'sky'}
-          icon="💧"
+          label="Hawkes Burst & Clusters"
+          value={hawkesTerm?.available ? `${hawkesVal >= 0 ? '+' : ''}${(hawkesVal * 100).toFixed(0)}%` : '—'}
+          sub={
+            edge
+              ? `${edge.metaOrders.length} split cluster(s) · ${hawkesTerm?.detail.split('·')[1]?.trim() ?? 'tape speed'}`
+              : 'Need >= 3 trades'
+          }
+          tone={hawkesVal > 0.15 ? 'green' : hawkesVal < -0.15 ? 'red' : 'neutral'}
+          icon="🔥"
+        />
+        <MetricCard
+          label="Microstructure Guard"
+          value={spoofLabel}
+          sub={
+            spoofMax >= 0.45
+              ? 'Flash-wall pulled without fills — penalized'
+              : makerPullSide
+                ? `Unfilled >55% ${makerPullSide.toLowerCase()} depth pulled in <500ms`
+                : absorptionDir !== 'NONE'
+                  ? `Resting touch soaking flow @ ${edge?.absorption.price?.toFixed(3)}`
+                  : kyleTerm?.available
+                    ? kyleTerm.detail
+                    : 'No flash-wall spoofs detected'
+          }
+          tone={spoofMax >= 0.45 || makerPullSide ? 'red' : absorptionDir !== 'NONE' ? 'amber' : 'green'}
+          icon="🛡"
         />
       </div>
 
-      {/* Volatility */}
-      <SectionTitle icon="📈">Volatility Forecast</SectionTitle>
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-        <MetricCard label="Realized Vol" value={`${fmt(a.realizedVolatility, 2)}%`} icon="📊" />
-        <MetricCard label="Liq Stress" value={`${fmt(a.liquidityStressProxy, 2)}%`} icon="🔭" />
-        <MetricCard
-          label="Forecast"
-          value={`${fmt(a.volatilityForecast, 2)}%`}
-          sub={a.volatilityForecast > 10 ? 'HIGH VOLATILITY' : a.volatilityForecast > 4 ? 'MODERATE' : 'LOW'}
-          tone={a.volatilityForecast > 10 ? 'red' : a.volatilityForecast > 4 ? 'amber' : 'green'}
-          icon="🌡"
-        />
+      {/* Price Drivers Strip (§5.2) */}
+      {priceDrivers && (
+        <div className="rounded-xl border border-white/10 bg-black/25 p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-mono">
+              <span className="font-semibold text-slate-200">
+                Last {priceDrivers.windowSec}s move:{' '}
+                <span
+                  className={
+                    priceDrivers.totalMoveCents >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                  }
+                >
+                  {priceDrivers.totalMoveCents >= 0 ? '+' : ''}
+                  {priceDrivers.totalMoveCents.toFixed(1)}¢
+                </span>
+              </span>
+              <span className="text-slate-400">
+                · Explained {priceDrivers.explainedPct.toFixed(0)}%
+              </span>
+              <span className="text-slate-500">
+                {priceDrivers.warmingUp
+                  ? `· Warming up (${priceDrivers.barsCollected}/${priceDrivers.minBarsRequired}s)`
+                  : `· OOS R² ${priceDrivers.modelR2Oos.toFixed(2)} (${priceDrivers.activeHorizonSec}s)`}
+              </span>
+            </div>
+            {priceDrivers.privateInfoWarning && (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border border-amber-400/35 bg-amber-500/15 text-amber-200">
+                ⚠ Private Info Risk ({(priceDrivers.unexplainedShare * 100).toFixed(0)}% unexplained)
+              </span>
+            )}
+          </div>
+
+          {(() => {
+            const maxAbs = Math.max(
+              0.5,
+              Math.abs(priceDrivers.unexplainedCents),
+              ...priceDrivers.drivers.map((d) => Math.abs(d.contributionCents))
+            )
+            return (
+              <div className="space-y-1.5 font-mono text-[11px]">
+                {priceDrivers.drivers.map((d) => {
+                  const pct = Math.min(100, (Math.abs(d.contributionCents) / maxAbs) * 100)
+                  const pos = d.contributionCents >= 0
+                  return (
+                    <div key={d.id} className="grid grid-cols-12 items-center gap-2">
+                      <span className="col-span-3 sm:col-span-2 text-slate-300 truncate">
+                        {d.label}
+                      </span>
+                      <span
+                        className={`col-span-2 text-right font-semibold ${
+                          pos ? 'text-emerald-300' : 'text-rose-300'
+                        }`}
+                      >
+                        {pos ? '+' : ''}
+                        {d.contributionCents.toFixed(1)}¢
+                      </span>
+                      <div className="col-span-4 sm:col-span-5 h-2 rounded bg-white/5 overflow-hidden">
+                        <div
+                          className={`h-full rounded ${
+                            pos ? 'bg-emerald-400/75' : 'bg-rose-400/75'
+                          }`}
+                          style={{ width: `${pct.toFixed(1)}%` }}
+                        />
+                      </div>
+                      <span className="col-span-3 text-[10px] text-slate-500 truncate">
+                        {d.leadMs > 0
+                          ? `(leads by ${(d.leadMs / 1000).toFixed(1)}s)`
+                          : d.status === 'WARMING_UP'
+                            ? 'provisional'
+                            : 'concurrent'}
+                      </span>
+                    </div>
+                  )
+                })}
+
+                <div className="grid grid-cols-12 items-center gap-2 pt-0.5 border-t border-white/5">
+                  <span className="col-span-3 sm:col-span-2 text-slate-400">Unexplained</span>
+                  <span
+                    className={`col-span-2 text-right font-semibold ${
+                      priceDrivers.privateInfoWarning ? 'text-amber-300' : 'text-slate-400'
+                    }`}
+                  >
+                    {priceDrivers.unexplainedCents >= 0 ? '+' : ''}
+                    {priceDrivers.unexplainedCents.toFixed(1)}¢
+                  </span>
+                  <div className="col-span-4 sm:col-span-5 h-2 rounded bg-white/5 overflow-hidden">
+                    <div
+                      className={`h-full rounded ${
+                        priceDrivers.privateInfoWarning ? 'bg-amber-400/80' : 'bg-slate-400/50'
+                      }`}
+                      style={{
+                        width: `${Math.min(100, (Math.abs(priceDrivers.unexplainedCents) / maxAbs) * 100).toFixed(1)}%`,
+                      }}
+                    />
+                  </div>
+                  <span className="col-span-3 text-[10px] text-amber-300/80 truncate">
+                    {priceDrivers.privateInfoWarning
+                      ? 'unmonitored info — stand aside'
+                      : `${(priceDrivers.unexplainedShare * 100).toFixed(0)}% residual`}
+                  </span>
+                </div>
+              </div>
+            )
+          })()}
+        </div>
+      )}
+
+      {/* Feature Health Table (§9, expanded automatically on ?debug=1) + Alerts */}
+      {showFeatureHealth && (
+        <div className="rounded-xl border border-white/10 bg-black/25 p-4 space-y-3">
+          {edge && edge.alerts.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Active Alerts</div>
+              {edge.alerts.map((al, i) => (
+                <div
+                  key={`${al.type}-${i}`}
+                  className="text-xs px-3 py-1.5 rounded-lg border border-amber-400/25 bg-amber-500/8 text-amber-200 flex justify-between gap-2"
+                >
+                  <span><strong>{al.type}:</strong> {al.message}</span>
+                  <span className="font-mono text-[10px] opacity-75 shrink-0">{al.severity}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {priceDrivers && (
+            <div className="overflow-x-auto">
+              <div className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">
+                Feature Admission Health (Purged Walk-Forward CV & Lead-Lag Gate)
+              </div>
+              <table className="w-full text-left font-mono text-[11px] border-collapse">
+                <thead>
+                  <tr className="text-slate-400 border-b border-white/10">
+                    <th className="py-1.5 pr-3">Factor</th>
+                    <th className="py-1.5 pr-3">Status</th>
+                    <th className="py-1.5 pr-3 text-right">IC</th>
+                    <th className="py-1.5 pr-3 text-right">t-stat</th>
+                    <th className="py-1.5 pr-3 text-right">Lead</th>
+                    <th className="py-1.5 pr-3 text-right">Inc. R²</th>
+                    <th className="py-1.5">Notes</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5">
+                  {priceDrivers.allFeatureHealth.map((f) => (
+                    <tr key={f.id} className={f.status === 'DEMOTED' ? 'opacity-65' : ''}>
+                      <td className="py-1.5 pr-3 text-slate-200 font-semibold">{f.label}</td>
+                      <td className="py-1.5 pr-3">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] ${
+                            f.status === 'ADMITTED'
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/30'
+                              : f.status === 'WARMING_UP'
+                                ? 'bg-sky-500/15 text-sky-300 border border-sky-400/30'
+                                : 'bg-rose-500/15 text-rose-300 border border-rose-400/30'
+                          }`}
+                        >
+                          {f.status}
+                        </span>
+                      </td>
+                      <td className="py-1.5 pr-3 text-right text-slate-300">{f.ic.toFixed(3)}</td>
+                      <td className="py-1.5 pr-3 text-right text-slate-300">{f.tStat.toFixed(2)}</td>
+                      <td className="py-1.5 pr-3 text-right text-slate-300">
+                        {f.bestLagMs >= 0 ? '+' : ''}
+                        {f.bestLagMs}ms
+                      </td>
+                      <td className="py-1.5 pr-3 text-right text-slate-300">
+                        {f.incrementalR2 >= 0 ? '+' : ''}
+                        {f.incrementalR2.toFixed(4)}
+                      </td>
+                      <td className="py-1.5 text-[10px] text-slate-400">
+                        {f.failReasons.length > 0
+                          ? f.failReasons.join(' · ')
+                          : `Admitted @ ${f.bestHorizonSec}s (${f.samples}s)`}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Passive Maker, negRisk Consistency & Behavioural Bias Strip (§8.3, §8.6, #9) */}
+      {(makerPlan || negRiskReport?.hasArbitrage || behaviouralBias?.tradeableFade || behaviouralBias?.roundNumberWall?.breakoutImminent) && (
+        <div className="rounded-xl border border-white/10 bg-white/3 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+          {makerPlan && (
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-slate-400">Maker Engine:</span>
+              {makerPlan.pulledByRegime || (!makerPlan.bidEnabled && !makerPlan.askEnabled) ? (
+                <span className="text-amber-300 font-semibold">QUOTES PULLED ({makerPlan.reason})</span>
+              ) : (
+                <span className={makerPlan.makerEv.positiveEv ? 'text-emerald-300' : 'text-slate-300'}>
+                  {makerPlan.bidEnabled && makerPlan.bidPrice != null ? `Bid ${(makerPlan.bidPrice * 100).toFixed(1)}¢` : 'Bid OFF'} /{' '}
+                  {makerPlan.askEnabled && makerPlan.askPrice != null ? `Ask ${(makerPlan.askPrice * 100).toFixed(1)}¢` : 'Ask OFF'} · EV{' '}
+                  {makerPlan.makerEv.netMakerEvCents >= 0 ? '+' : ''}
+                  {makerPlan.makerEv.netMakerEvCents.toFixed(2)}¢ · Fill{' '}
+                  {(Math.max(makerPlan.makerEv.fillProbBid, makerPlan.makerEv.fillProbAsk) * 100).toFixed(0)}%
+                  {makerPlan.qualifiesForRewards ? ' · LP Reward ✓' : ''}
+                </span>
+              )}
+            </div>
+          )}
+          <div className="flex items-center gap-2 flex-wrap">
+            {negRiskReport?.hasArbitrage && (
+              <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
+                negRisk {negRiskReport.recommendedRoute}{' '}
+                +{(negRiskReport.recommendedRoute === 'BUY_SET' ? negRiskReport.buySetNetEdgeCents : negRiskReport.convertNetEdgeCents).toFixed(2)}¢
+              </span>
+            )}
+            {(behaviouralBias?.tradeableFade || behaviouralBias?.roundNumberWall?.breakoutImminent) && (
+              <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-400/30">
+                {behaviouralBias.reason}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Execution cost & phantom-filtered depth side by side */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
+        <CostLadder a={a} />
+
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-2 gap-2">
+            <MetricCard
+              label="Real Bid Depth"
+              value={fmtUsd(a.realBidDepthUsd)}
+              sub={`${a.bidLevels} levels (top-10 filtered)`}
+              tone="green"
+              icon="▲"
+            />
+            <MetricCard
+              label="Real Ask Depth"
+              value={fmtUsd(a.realAskDepthUsd)}
+              sub={`${a.askLevels} levels (top-10 filtered)`}
+              tone="red"
+              icon="▼"
+            />
+          </div>
+          <MetricCard
+            label="Liquidity Trend"
+            value={a.liquidityChange > 5 ? 'IMPROVING' : a.liquidityChange < -5 ? 'DETERIORATING' : 'STABLE'}
+            sub={`${a.liquidityChange >= 0 ? '+' : ''}${fmt(a.liquidityChange, 1)}% vs previous snapshot · max fill $${a.maxTradeableUsd.toLocaleString()}`}
+            tone={a.liquidityChange > 5 ? 'green' : a.liquidityChange < -5 ? 'red' : 'sky'}
+            icon="💧"
+          />
+          <div className="text-[10px] leading-snug text-slate-600 px-1">
+            Real depth counts only top-10 levels above the phantom floor — excluding dust and spoof orders.
+          </div>
+        </div>
       </div>
+    </div>
+  )
+}
+
+// ── Cross-Market Event Execution Matrix ──────────────────────────────────────
+function EventActionMatrix({
+  eventMatrix,
+  markets,
+  onSelectTarget,
+}: {
+  eventMatrix: LiveOrderbookResponse['eventMatrix']
+  markets: LiveMarketData[]
+  onSelectTarget: (marketIdx: number, tokenIdx: number) => void
+}) {
+  const [showSettling, setShowSettling] = useState(false)
+  const settling = eventMatrix?.settling ?? []
+  const suspectCount = eventMatrix?.suspect?.length ?? 0
+
+  if (!eventMatrix || (eventMatrix.ranked.length === 0 && settling.length === 0)) return null
+  const actionable = eventMatrix.ranked.filter((r) => r.action !== 'NO_TRADE' && !r.suspect)
+  const rows = (actionable.length > 0 ? actionable : eventMatrix.ranked).slice(0, 8)
+  const best = eventMatrix.bestOpportunity
+
+  const jumpTo = (marketId: string, tokenId: string) => {
+    const mIdx = markets.findIndex((m) => m.marketId === marketId)
+    if (mIdx < 0) return
+    const tIdx = markets[mIdx].tokens.findIndex((t) => t.tokenId === tokenId)
+    onSelectTarget(mIdx, Math.max(0, tIdx))
+  }
+
+  return (
+    <div className="rounded-xl border border-sky-400/20 bg-linear-to-br from-sky-500/8 via-white/3 to-transparent p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-base">🎯</span>
+          <span className="text-xs font-bold uppercase tracking-[0.18em] text-sky-300">
+            Event Action Matrix — Where to Execute Now
+          </span>
+          {suspectCount > 0 && (
+            <span
+              className="text-[10px] font-mono px-2 py-0.5 rounded border border-amber-400/40 bg-amber-500/15 text-amber-200"
+              title="One or more markets disagreed with a deep book by >15¢ and were gated out as MODEL SUSPECT"
+            >
+              ⚠ {suspectCount} SUSPECT GATED
+            </span>
+          )}
+        </div>
+        {best ? (
+          <button
+            onClick={() => jumpTo(best.marketId, best.tokenId)}
+            className={`text-xs font-mono font-bold px-3 py-1 rounded-lg border cursor-pointer transition ${
+              best.polymarketAction === 'BUY'
+                ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                : best.polymarketAction === 'BUY_COMPLEMENT'
+                  ? 'border-violet-400/40 bg-violet-500/20 text-violet-200 hover:bg-violet-500/30'
+                  : 'border-rose-400/40 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30'
+            }`}
+            title={
+              best.polymarketAction === 'BUY_COMPLEMENT'
+                ? `Polymarket has no naked shorting: selling ${best.outcomeName} @ ${(best.targetPrice * 100).toFixed(1)}¢ routes as ${best.displayAction} @ ${(best.displayPrice * 100).toFixed(1)}¢`
+                : best.rationale
+            }
+          >
+            TOP PICK: {best.displayAction} @ {(best.displayPrice * 100).toFixed(1)}¢ (+{best.netEdgeCents.toFixed(1)}¢ · EV ${best.expectedValueUsd.toFixed(2)} · ${best.recommendedUsd})
+          </button>
+        ) : (
+          <span className="text-[11px] font-mono text-slate-400">
+            No active market clears fee + sanity hurdle right now
+          </span>
+        )}
+      </div>
+
+      {rows.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-white/10 text-[10px] uppercase tracking-wider text-slate-500">
+                <th className="py-1.5 pr-3">Market / Outcome</th>
+                <th className="py-1.5 px-2">Type</th>
+                <th className="py-1.5 px-2">Order Action</th>
+                <th className="py-1.5 px-2 text-right">Limit</th>
+                <th className="py-1.5 px-2 text-right">Fair</th>
+                <th className="py-1.5 px-2 text-right">Net Edge</th>
+                <th className="py-1.5 px-2 text-right">EV / Kelly</th>
+                <th className="py-1.5 pl-2">Reason</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/5">
+              {rows.map((r) => {
+                const isBuy = r.polymarketAction === 'BUY'
+                const isComplement = r.polymarketAction === 'BUY_COMPLEMENT'
+                const isReduce = r.polymarketAction === 'SELL_REDUCE'
+                return (
+                  <tr
+                    key={`${r.marketId}-${r.tokenId}`}
+                    onClick={() => jumpTo(r.marketId, r.tokenId)}
+                    className={`hover:bg-white/5 cursor-pointer transition ${r.suspect ? 'opacity-75' : ''}`}
+                  >
+                    <td className="py-2 pr-3 max-w-60">
+                      <div className="font-semibold text-slate-200 truncate">{r.outcomeName}</div>
+                      <div className="text-[10px] text-slate-500 truncate">{r.marketTitle}</div>
+                    </td>
+                    <td className="py-2 px-2">
+                      <span className="inline-block px-1.5 py-0.5 rounded bg-white/5 border border-white/10 font-mono text-[9px] text-slate-300 whitespace-nowrap">
+                        {r.marketKindBadge}
+                      </span>
+                    </td>
+                    <td className="py-2 px-2">
+                      <span
+                        className={`inline-block px-2 py-0.5 rounded border font-mono text-[10px] font-bold whitespace-nowrap ${
+                          r.suspect
+                            ? 'border-amber-400/40 bg-amber-500/15 text-amber-300'
+                            : isBuy
+                              ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300'
+                              : isComplement
+                                ? 'border-violet-400/35 bg-violet-500/15 text-violet-200'
+                                : isReduce
+                                  ? 'border-rose-400/35 bg-rose-500/15 text-rose-300'
+                                  : 'border-white/10 bg-white/5 text-slate-400'
+                        }`}
+                        title={
+                          isComplement
+                            ? `No naked shorting on Polymarket: equivalent to selling ${r.outcomeName} @ ${(r.targetPrice * 100).toFixed(1)}¢`
+                            : undefined
+                        }
+                      >
+                        {r.displayAction}
+                      </span>
+                    </td>
+                    <td className="py-2 px-2 text-right font-mono font-bold text-white">
+                      {(r.displayPrice * 100).toFixed(1)}¢
+                    </td>
+                    <td className="py-2 px-2 text-right font-mono text-slate-300">
+                      {((isComplement ? 1 - r.fairProb : r.fairProb) * 100).toFixed(1)}%
+                    </td>
+                    <td
+                      className={`py-2 px-2 text-right font-mono font-bold ${
+                        r.suspect
+                          ? 'text-amber-300'
+                          : r.netEdgeCents >= 1.2
+                            ? 'text-emerald-300'
+                            : r.netEdgeCents > 0
+                              ? 'text-amber-300'
+                              : 'text-slate-500'
+                      }`}
+                    >
+                      {r.suspect ? 'GATED' : `${r.netEdgeCents >= 0 ? '+' : ''}${r.netEdgeCents.toFixed(1)}¢`}
+                    </td>
+                    <td className="py-2 px-2 text-right font-mono whitespace-nowrap">
+                      {r.recommendedUsd > 0 ? (
+                        <>
+                          <span className="text-emerald-300 font-semibold">${r.expectedValueUsd.toFixed(2)}</span>
+                          <span className="text-slate-500"> · </span>
+                          <span className="text-sky-300">${r.recommendedUsd}</span>
+                        </>
+                      ) : (
+                        <span className="text-slate-500">—</span>
+                      )}
+                    </td>
+                    <td className="py-2 pl-2 text-[11px] text-slate-400 max-w-65 truncate" title={r.rationale}>
+                      {r.rationale}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {settling.length > 0 && (
+        <div className="pt-2 border-t border-white/8">
+          <button
+            onClick={() => setShowSettling((s) => !s)}
+            className="text-[10px] font-mono text-slate-400 hover:text-slate-200 cursor-pointer flex items-center gap-1.5"
+          >
+            <span>{showSettling ? '▼' : '▶'}</span>
+            <span>Settling / Finished / Illiquid ({settling.length} filtered out)</span>
+          </button>
+          {showSettling && (
+            <div className="mt-2 space-y-1">
+              {settling.slice(0, 12).map((r) => (
+                <div
+                  key={`settle-${r.marketId}-${r.tokenId}`}
+                  onClick={() => jumpTo(r.marketId, r.tokenId)}
+                  className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-500 px-2 py-1 rounded bg-white/2 hover:bg-white/5 cursor-pointer"
+                >
+                  <span className="truncate max-w-72">
+                    <span className="text-slate-400">[{r.marketKindBadge}]</span> {r.outcomeName} · {r.marketTitle}
+                  </span>
+                  <span className="text-slate-400">
+                    {r.lifecycle} ({(r.displayPrice * 100).toFixed(1)}¢) — {r.lifecycleReason}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }
@@ -528,7 +1161,15 @@ interface HolderTraderDetail {
   joinedAt: number
   joinedDaysAgo: number
   predictions: number
-  winRate: number // fetched but intentionally not shown here (Ask 3)
+  winRate: number
+  winCount?: number
+  lossCount?: number
+  settledMarkets?: number
+  rawWinRate?: number
+  allWins?: number
+  allLosses?: number
+  dollarWinRate?: number
+  profitFactor?: number | null
   volume: number
   pnl: number
   windows: Record<HolderWindow, HolderTraderWindowData>
@@ -537,6 +1178,27 @@ interface HolderDetailState {
   loading: boolean
   error?: string
   data?: HolderTraderDetail
+}
+
+function isWalletNetLosing(dollarWinRate?: number, profitFactor?: number | null): boolean {
+  return (
+    (profitFactor != null && profitFactor < 1) ||
+    (dollarWinRate != null && dollarWinRate >= 0 && dollarWinRate < 0.48)
+  )
+}
+
+function winRateColorClass(
+  winRate: number,
+  dollarWinRate?: number,
+  profitFactor?: number | null,
+  strongThreshold = 0.58,
+  emptyClass = 'text-slate-500',
+): string {
+  if (winRate < 0) return emptyClass
+  if (isWalletNetLosing(dollarWinRate, profitFactor)) return 'text-rose-400'
+  if (winRate >= strongThreshold) return 'text-emerald-300'
+  if (winRate >= 0.48) return 'text-sky-300'
+  return 'text-amber-300'
 }
 
 /** Compact inline sparkline of a wallet's window-rebased cumulative-P&L graph. */
@@ -581,6 +1243,57 @@ function HolderMiniSpark({ values }: { values: number[] }) {
 }
 
 
+type HolderSortKey = 'rank' | 'shares' | 'avgPrice' | 'pnl' | 'winRate' | 'predictions' | 'joined'
+type SortDirection = 'desc' | 'asc'
+
+const HOLDER_SORT_PILLS: { key: HolderSortKey; label: string }[] = [
+  { key: 'rank', label: 'Default (#)' },
+  { key: 'winRate', label: 'Win Rate' },
+  { key: 'predictions', label: 'Predictions' },
+  { key: 'joined', label: 'Joined' },
+  { key: 'pnl', label: 'Profit / Loss' },
+  { key: 'shares', label: 'Shares' },
+]
+
+function holderSortMetric(h: TopHolder, key: HolderSortKey): { valid: boolean; value: number; tie?: number } {
+  switch (key) {
+    case 'shares':
+      return { valid: Number.isFinite(h.shares) && h.shares > 0, value: h.shares }
+    case 'avgPrice':
+      return { valid: Number.isFinite(h.avgBuyPrice) && h.avgBuyPrice > 0, value: h.avgBuyPrice }
+    case 'pnl':
+      return {
+        valid: h.avgBuyPrice > 0 || h.totalCost > 0,
+        value: Number.isFinite(h.unrealizedPnl) ? h.unrealizedPnl : 0,
+      }
+    case 'winRate':
+      return {
+        valid: Number.isFinite(h.winRate) && h.winRate >= 0,
+        value: h.winRate,
+        tie: h.dollarWinRate != null && h.dollarWinRate >= 0 ? h.dollarWinRate : h.settledMarkets ?? 0,
+      }
+    case 'predictions':
+      return { valid: Number.isFinite(h.totalPredictions) && h.totalPredictions > 0, value: h.totalPredictions }
+    case 'joined':
+      return { valid: Number.isFinite(h.joinedDate) && h.joinedDate > 0, value: h.joinedDate }
+    default:
+      return { valid: true, value: h.rank }
+  }
+}
+
+function sortHolders(holders: TopHolder[], key: HolderSortKey, dir: SortDirection): TopHolder[] {
+  if (key === 'rank') return holders
+  const factor = dir === 'desc' ? -1 : 1
+  return [...holders].sort((a, b) => {
+    const ma = holderSortMetric(a, key)
+    const mb = holderSortMetric(b, key)
+    if (ma.valid !== mb.valid) return ma.valid ? -1 : 1
+    if (ma.value !== mb.value) return (ma.value - mb.value) * factor
+    if ((ma.tie ?? 0) !== (mb.tie ?? 0)) return ((ma.tie ?? 0) - (mb.tie ?? 0)) * factor
+    return a.rank - b.rank
+  })
+}
+
 function TopHoldersPanel({
   conditionId,
   tokens,
@@ -597,6 +1310,8 @@ function TopHoldersPanel({
   const [expanded, setExpanded] = useState(true)
   const [activeTab, setActiveTab] = useState(0)    // index into outcomeGroups
   const [page, setPage] = useState(0)              // pagination within active tab
+  const [sortKey, setSortKey] = useState<HolderSortKey>('rank')
+  const [sortDir, setSortDir] = useState<SortDirection>('desc')
   const [copiedWallet, setCopiedWallet] = useState<string | null>(null)
 
   // Ask 4 — lazy per-wallet trader profile shown when a holder row is expanded.
@@ -724,9 +1439,31 @@ function TopHoldersPanel({
   const currentGroup = data?.outcomeGroups?.[activeTab] ?? null
   const totalUsers = data?.outcomeGroups?.reduce((s, g) => s + g.holders.length, 0) ?? 0
 
-  // Pagination
-  const allHolders  = currentGroup?.holders ?? []
-  const totalPages  = Math.max(1, Math.ceil(allHolders.length / HOLDERS_PER_PAGE))
+  const handleSortClick = (key: HolderSortKey) => {
+    setPage(0)
+    if (key === 'rank') {
+      setSortKey('rank')
+      setSortDir('desc')
+      return
+    }
+    if (sortKey !== key) {
+      setSortKey(key)
+      setSortDir('desc')
+    } else if (sortDir === 'desc') {
+      setSortDir('asc')
+    } else {
+      setSortKey('rank')
+      setSortDir('desc')
+    }
+  }
+
+  // Global sort across all holders before slicing the active 15-row page
+  const sortedHolders = useMemo(
+    () => sortHolders(currentGroup?.holders ?? [], sortKey, sortDir),
+    [currentGroup, sortKey, sortDir],
+  )
+  const allHolders = sortedHolders
+  const totalPages = Math.max(1, Math.ceil(allHolders.length / HOLDERS_PER_PAGE))
   const pageHolders = allHolders.slice(page * HOLDERS_PER_PAGE, (page + 1) * HOLDERS_PER_PAGE)
 
   return (
@@ -814,26 +1551,106 @@ function TopHoldersPanel({
 
           {currentGroup && allHolders.length > 0 && (
             <div>
-              {/* Column headers */}
+              {/* Quick sort controls (click any column header or pill to cycle Dec -> Inc -> Default) */}
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 px-1">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold mr-0.5">
+                    Sort:
+                  </span>
+                  {HOLDER_SORT_PILLS.map(pill => {
+                    const active = sortKey === pill.key
+                    return (
+                      <button
+                        key={pill.key}
+                        type="button"
+                        onClick={() => handleSortClick(pill.key)}
+                        className={`text-[11px] px-2.5 py-1 rounded-md border font-medium transition flex items-center gap-1 ${
+                          active
+                            ? 'border-violet-400/50 bg-violet-500/20 text-violet-200'
+                            : 'border-white/8 bg-white/3 text-slate-400 hover:text-white hover:bg-white/6'
+                        }`}
+                      >
+                        <span>{pill.label}</span>
+                        {active && pill.key !== 'rank' && (
+                          <span className="text-[10px] font-mono text-violet-300">
+                            {sortDir === 'desc' ? '▼' : '▲'}
+                          </span>
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+                {sortKey !== 'rank' && (
+                  <button
+                    type="button"
+                    onClick={() => setSortDir(d => (d === 'desc' ? 'asc' : 'desc'))}
+                    className="text-[10px] px-2 py-1 rounded border border-sky-400/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 font-mono transition"
+                    title="Toggle decreasing / increasing order"
+                  >
+                    {sortDir === 'desc' ? '↓ Decreasing (High → Low)' : '↑ Increasing (Low → High)'}
+                  </button>
+                )}
+              </div>
+
+              {/* Column headers (clickable sort toggles) */}
               <div
-                className="grid gap-2 mb-2 px-2"
-                style={{ gridTemplateColumns: '2.5rem 1fr 6.5rem 6.5rem 7.5rem 6rem 5.5rem 1.5rem' }}
+                className="grid gap-2 mb-2 px-2 items-center"
+                style={{ gridTemplateColumns: '2.5rem 1fr 5.8rem 5.8rem 7rem 6.2rem 5.5rem 5rem 1.5rem' }}
               >
-                <span className="text-xs uppercase tracking-wider text-slate-500 font-bold">#</span>
+                <button
+                  type="button"
+                  onClick={() => handleSortClick('rank')}
+                  title="Reset to default share-size rank"
+                  className={`text-left text-xs uppercase tracking-wider font-bold transition ${
+                    sortKey === 'rank' ? 'text-violet-300' : 'text-slate-500 hover:text-slate-300'
+                  }`}
+                >
+                  #
+                </button>
                 <span className="text-xs uppercase tracking-wider text-slate-500 font-bold">User</span>
-                <span className="text-xs uppercase tracking-wider text-slate-500 font-bold text-right">Shares</span>
-                <span className="text-xs uppercase tracking-wider text-slate-500 font-bold text-right">Avg Price</span>
-                <span className="text-xs uppercase tracking-wider text-slate-500 font-bold text-right">Profit / Loss</span>
-                <span className="text-xs uppercase tracking-wider text-violet-400/80 font-bold text-right">Predictions</span>
-                <span className="text-xs uppercase tracking-wider text-violet-400/80 font-bold text-right">Joined</span>
+                {(
+                  [
+                    { key: 'shares', label: 'Shares', base: 'text-slate-500 hover:text-white' },
+                    { key: 'avgPrice', label: 'Avg Price', base: 'text-slate-500 hover:text-white' },
+                    { key: 'pnl', label: 'Profit / Loss', base: 'text-slate-500 hover:text-white' },
+                    { key: 'winRate', label: 'Win Rate', base: 'text-emerald-400/80 hover:text-emerald-300' },
+                    { key: 'predictions', label: 'Predictions', base: 'text-violet-400/80 hover:text-violet-300' },
+                    { key: 'joined', label: 'Joined', base: 'text-violet-400/80 hover:text-violet-300' },
+                  ] as { key: HolderSortKey; label: string; base: string }[]
+                ).map(col => {
+                  const active = sortKey === col.key
+                  return (
+                    <button
+                      key={col.key}
+                      type="button"
+                      onClick={() => handleSortClick(col.key)}
+                      title={`Sort by ${col.label} (click to cycle Decreasing / Increasing / Default)`}
+                      className={`group flex items-center justify-end gap-1 text-xs uppercase tracking-wider font-bold text-right transition cursor-pointer ${
+                        active ? 'text-white underline decoration-violet-400/70 underline-offset-4' : col.base
+                      }`}
+                    >
+                      <span>{col.label}</span>
+                      <span className={`text-[10px] font-mono ${active ? 'text-violet-300' : 'opacity-0 group-hover:opacity-60'}`}>
+                        {active ? (sortDir === 'desc' ? '▼' : '▲') : '↕'}
+                      </span>
+                    </button>
+                  )
+                })}
                 <span className="sr-only">Expand</span>
               </div>
 
               <div className="space-y-1.5">
                 {pageHolders.map((holder, i) => {
                   const globalIdx = page * HOLDERS_PER_PAGE + i
+                  const displayRank = holder.rank ?? (globalIdx + 1)
                   const detail = details[holder.proxyWallet]
                   const isOpen = expandedWallet === holder.proxyWallet
+                  const wr = holder.winRate
+                  const dwr = holder.dollarWinRate
+                  const pf = holder.profitFactor
+                  const isNetLosing = isWalletNetLosing(dwr, pf)
+                  const wrColor = winRateColorClass(wr, dwr, pf, 0.58, 'text-slate-500')
+                  const rankRow = sortKey === 'rank' ? globalIdx : displayRank - 1
                   return (
                     <div key={holder.proxyWallet}>
                     <div
@@ -844,21 +1661,21 @@ function TopHoldersPanel({
                       className={`grid gap-2 items-center px-2 py-2.5 rounded-lg transition cursor-pointer ${
                         isOpen ? 'ring-1 ring-violet-400/40 ' : ''
                       }${
-                        globalIdx === 0
+                        rankRow === 0
                           ? 'bg-amber-400/8 border border-amber-400/15'
-                          : globalIdx === 1
+                          : rankRow === 1
                           ? 'bg-white/4 border border-white/6'
-                          : globalIdx === 2
+                          : rankRow === 2
                           ? 'bg-white/3 border border-white/5'
                           : 'bg-white/2 border border-white/3 hover:bg-white/4'
                       }`}
-                      style={{ gridTemplateColumns: '2.5rem 1fr 6.5rem 6.5rem 7.5rem 6rem 5.5rem 1.5rem' }}
+                      style={{ gridTemplateColumns: '2.5rem 1fr 5.8rem 5.8rem 7rem 6.2rem 5.5rem 5rem 1.5rem' }}
                     >
                       {/* Rank */}
                       <span className={`text-sm font-black font-mono text-center ${
-                        globalIdx === 0 ? 'text-amber-300' : globalIdx === 1 ? 'text-slate-300' : globalIdx === 2 ? 'text-amber-700' : 'text-slate-500'
+                        rankRow === 0 ? 'text-amber-300' : rankRow === 1 ? 'text-slate-300' : rankRow === 2 ? 'text-amber-700' : 'text-slate-500'
                       }`}>
-                        {globalIdx === 0 ? '🥇' : globalIdx === 1 ? '🥈' : globalIdx === 2 ? '🥉' : `#${globalIdx + 1}`}
+                        {rankRow === 0 ? '🥇' : rankRow === 1 ? '🥈' : rankRow === 2 ? '🥉' : `#${displayRank}`}
                       </span>
 
                       {/* User identity */}
@@ -956,6 +1773,40 @@ function TopHoldersPanel({
                         {holder.avgBuyPrice > 0 && (
                           <div className={`text-[14px] ${pnlColor(holder.unrealizedPnl)}`}>
                             @ {fmtPrice(holder.currentPrice)} now
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Real Settled Win Rate */}
+                      <div
+                        className="text-right"
+                        title={
+                          holder.settledMarkets && holder.settledMarkets > 0
+                            ? [
+                                `Directional (<98¢ entry): ${holder.winCount ?? 0}W-${holder.lossCount ?? 0}L (${wr >= 0 ? `${(wr * 100).toFixed(1)}%` : '—'})`,
+                                holder.allWins != null && holder.allLosses != null && (holder.allWins !== (holder.winCount ?? 0) || holder.allLosses !== (holder.lossCount ?? 0))
+                                  ? `All settled incl. ≥98¢ bonds: ${holder.allWins}W-${holder.allLosses}L`
+                                  : null,
+                                dwr != null && dwr >= 0
+                                  ? `Dollar-weighted WR: ${(dwr * 100).toFixed(1)}%${pf != null ? ` · Profit Factor: ${pf.toFixed(2)}x` : ''}`
+                                  : null,
+                                'Includes CLOSED redeems + OPEN unredeemed $0 losses',
+                              ].filter(Boolean).join('\n')
+                            : 'No settled closed or expired positions available'
+                        }
+                      >
+                        <div className={`text-[14px] font-bold font-mono ${wrColor}`}>
+                          {wr >= 0 ? `${(wr * 100).toFixed(1)}%` : '—'}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500">
+                          {holder.settledMarkets && holder.settledMarkets > 0
+                            ? `${holder.winCount ?? 0}W-${holder.lossCount ?? 0}L`
+                            : 'no closed'}
+                        </div>
+                        {((dwr != null && dwr >= 0) || pf != null) && (
+                          <div className={`text-[9px] font-mono ${isNetLosing ? 'text-rose-400/90' : 'text-slate-400'}`}>
+                            {dwr != null && dwr >= 0 ? `${(dwr * 100).toFixed(0)}% $WR` : ''}
+                            {pf != null ? `${dwr != null && dwr >= 0 ? ' · ' : ''}${pf.toFixed(2)}x` : ''}
                           </div>
                         )}
                       </div>
@@ -1065,8 +1916,34 @@ function TopHoldersPanel({
                                 </div>
                               </div>
 
-                              {/* Trader summary — join / predictions / volume / all-time P&L. No win rate, no score. */}
-                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                              {/* Trader summary — win rate / predictions / joined / volume / all-time P&L */}
+                              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                                <div className="rounded-lg border border-white/10 bg-white/5 p-2 text-center">
+                                  <div className="text-[10px] uppercase text-slate-400">Real Win Rate</div>
+                                  {(() => {
+                                    const d = detail.data
+                                    const dNetLosing = isWalletNetLosing(d.dollarWinRate, d.profitFactor)
+                                    const dWrColor = winRateColorClass(d.winRate, d.dollarWinRate, d.profitFactor, 0.55, 'text-slate-400')
+                                    return (
+                                      <>
+                                        <div className={`mt-0.5 text-sm font-bold font-mono ${dWrColor}`}>
+                                          {d.winRate >= 0 ? `${(d.winRate * 100).toFixed(1)}%` : '—'}
+                                        </div>
+                                        {d.settledMarkets != null && d.settledMarkets > 0 && (
+                                          <div className="text-[9px] text-slate-400 font-mono">
+                                            {d.winCount ?? 0}W-{d.lossCount ?? 0}L
+                                          </div>
+                                        )}
+                                        {((d.dollarWinRate != null && d.dollarWinRate >= 0) || d.profitFactor != null) && (
+                                          <div className={`text-[9px] font-mono ${dNetLosing ? 'text-rose-400/90' : 'text-slate-400'}`}>
+                                            {d.dollarWinRate != null && d.dollarWinRate >= 0 ? `${(d.dollarWinRate * 100).toFixed(0)}% $WR` : ''}
+                                            {d.profitFactor != null ? `${d.dollarWinRate != null && d.dollarWinRate >= 0 ? ' · ' : ''}${d.profitFactor.toFixed(2)}x PF` : ''}
+                                          </div>
+                                        )}
+                                      </>
+                                    )
+                                  })()}
+                                </div>
                                 <div className="rounded-lg border border-white/10 bg-white/5 p-2 text-center">
                                   <div className="text-[10px] uppercase text-slate-400">Predictions</div>
                                   <div className="mt-0.5 text-sm font-bold text-white">{fmtPredictions(detail.data.predictions)}</div>
@@ -1317,7 +2194,7 @@ function RefreshRing({ interval, timeLeft }: { interval: number; timeLeft: numbe
 
 // ── Main Dashboard ─────────────────────────────────────────────────────────────
 
-const REFRESH_INTERVAL = 1 // second — main CLOB refresh (orderbook/analytics only)
+const REFRESH_INTERVAL = 15 // seconds — heavy analytics sync; L2 book & live scores stream in ms via WS
 // const QUICK_SEARCHES = ['Bitcoin', 'US Election', 'Ethereum', 'World Cup', 'AI', 'Fed Rate']
 
 export function OrderbookDashboard() {
@@ -1329,16 +2206,50 @@ export function OrderbookDashboard() {
   const [selectedToken, setSelectedToken] = useState(0)
   const [timeLeft, setTimeLeft] = useState(REFRESH_INTERVAL)
   const [isLive, setIsLive] = useState(false)
+  const [debugMode, setDebugMode] = useState(false)
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
   const [recentSearches, setRecentSearches] = useState<string[]>([])
+  const [bankrollUsd, setBankrollUsd] = useState<number>(() => {
+    if (typeof window === 'undefined') return 250
+    const saved = Number(window.localStorage.getItem('ob_bankroll_usd'))
+    return Number.isFinite(saved) && saved >= 25 ? saved : 250
+  })
+  const [maxTradeUsd, setMaxTradeUsd] = useState<number>(() => {
+    if (typeof window === 'undefined') return 50
+    const saved = Number(window.localStorage.getItem('ob_max_trade_usd'))
+    return Number.isFinite(saved) && saved >= 5 ? saved : 50
+  })
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('ob_bankroll_usd', String(bankrollUsd))
+    }
+  }, [bankrollUsd])
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('ob_max_trade_usd', String(maxTradeUsd))
+    }
+  }, [maxTradeUsd])
 
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const currentQueryRef = useRef('')
+  const inFlightRef = useRef(false)
+  const hasDataRef = useRef(false)
+
+  // Esports live streaming + real-time match telemetry state
+  const [showEsportsStream, setShowEsportsStream] = useState(false)
+  const [esportsStreamData, setEsportsStreamData] = useState<{
+    isEsports: boolean
+    matchedMatch: LiveMatchTelemetry | null
+    streams: StreamSourceItem[]
+    topLiveStreams: StreamSourceItem[]
+  } | null>(null)
 
   const fetchData = useCallback(async (q: string) => {
-    if (!q.trim()) return
-    setLoading(true)
+    if (!q.trim() || inFlightRef.current) return
+    inFlightRef.current = true
+    if (!hasDataRef.current) setLoading(true)
     setError(null)
     try {
       // Detect if it's a URL or slug
@@ -1355,13 +2266,17 @@ export function OrderbookDashboard() {
       if (!json.success || !json.data) {
         throw new Error(json.error || 'Failed to fetch orderbook data')
       }
+      hasDataRef.current = true
       setData(json.data)
       setLastUpdated(new Date())
       setIsLive(true)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch data')
-      setIsLive(false)
+      if (!hasDataRef.current) {
+        setError(err instanceof Error ? err.message : 'Failed to fetch data')
+        setIsLive(false)
+      }
     } finally {
+      inFlightRef.current = false
       setLoading(false)
     }
   }, [])
@@ -1420,12 +2335,178 @@ export function OrderbookDashboard() {
     }
   }, [])
 
+  // Support deep linking via /orderbook?q=<slug-or-query>
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('debug') === '1') setDebugMode(true)
+    const initialQ = params.get('q') || params.get('slug')
+    if (initialQ && initialQ.trim()) {
+      const qVal = initialQ.trim()
+      setQuery(qVal)
+      currentQueryRef.current = qVal
+      void fetchData(qVal)
+      setTimeLeft(REFRESH_INTERVAL)
+      if (intervalRef.current) clearInterval(intervalRef.current)
+      if (countdownRef.current) clearInterval(countdownRef.current)
+      intervalRef.current = setInterval(() => {
+        void fetchData(currentQueryRef.current)
+        setTimeLeft(REFRESH_INTERVAL)
+      }, REFRESH_INTERVAL * 1000)
+      countdownRef.current = setInterval(() => {
+        setTimeLeft(prev => Math.max(0, prev - 1))
+      }, 1000)
+    }
+  }, [fetchData])
+
+  // Fetch matching live esports streams & telemetry whenever event changes or stream panel is opened
+  const activeEventTitle = data?.eventTitle || query
+  const esportsInFlightRef = useRef(false)
+  const fetchEsportsStreams = useCallback(async (qText: string) => {
+    if (esportsInFlightRef.current) return
+    esportsInFlightRef.current = true
+    try {
+      const res = await fetch('/api/esports', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'streams', query: qText }),
+      })
+      if (!res.ok) return
+      const json = await res.json()
+      if (json.success) {
+        setEsportsStreamData({
+          isEsports: Boolean(json.isEsports),
+          matchedMatch: json.matchedMatch ?? null,
+          streams: json.streams ?? [],
+          topLiveStreams: json.topLiveStreams ?? [],
+        })
+        if (json.isEsports) {
+          setShowEsportsStream(true)
+        }
+      }
+    } catch { /* ignore */ } finally {
+      esportsInFlightRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    // Wait for initial eventTitle lookup when loading a slug so the stream doesn't mount twice
+    if (loading && !data) return
+    if (!activeEventTitle && !showEsportsStream) return
+    void fetchEsportsStreams(activeEventTitle || '')
+    if (!showEsportsStream) return
+    const timer = setInterval(() => {
+      void fetchEsportsStreams(activeEventTitle || '')
+    }, 4_000)
+    return () => clearInterval(timer)
+  }, [activeEventTitle, showEsportsStream, fetchEsportsStreams, loading, data])
+
   // Current selection
   const currentMarket = data?.markets?.[selectedMarket]
   const currentToken = currentMarket?.tokens?.[selectedToken]
-  const analytics = currentToken?.analytics ?? null
-  const bookSnapshot = currentToken?.bookSnapshot ?? null
-  const hasLiveBook = currentToken?.hasLiveBook ?? false
+
+  // Direct browser-to-Polymarket CLOB WebSocket for sub-100ms live orderbook & curve updates
+  const activeMarketTokenIds = useMemo(
+    () => (currentMarket && !currentMarket.closed ? currentMarket.tokens.map(t => t.tokenId) : []),
+    [currentMarket],
+  )
+  const seedTradesMap = useMemo(() => {
+    if (!currentMarket) return undefined
+    const map: Record<string, LiveTradeTick[]> = {}
+    for (const t of currentMarket.tokens) {
+      if (t.recentTrades?.length) {
+        map[t.tokenId] = t.recentTrades.map(tr => ({
+          tokenId: t.tokenId,
+          price: tr.price,
+          size: tr.size,
+          side: tr.side,
+          timestamp: tr.timestamp,
+        }))
+      }
+    }
+    return map
+  }, [currentMarket])
+  const { books: wsBooks, stats: wsStats } = usePolymarketLiveStream(activeMarketTokenIds, seedTradesMap)
+  const { scoreState: liveSportsScore, connected: sportsWsConnected } = usePolymarketSportsStream(
+    data?.eventSlug,
+    data?.liveEventScore ?? null,
+    { eventTitle: data?.eventTitle, teamNames: currentMarket?.outcomes },
+  )
+  const { connected: bo3WsConnected } = useBo3LiveStream(
+    Boolean(showEsportsStream || esportsStreamData?.isEsports || liveSportsScore?.live),
+    () => { void fetchEsportsStreams(activeEventTitle || '') },
+  )
+  const {
+    liveEdge,
+    reactionWindow,
+    liveEventMatrix,
+    liveEventIntel,
+    markoutSummary,
+    feedLag,
+    truthEstimate,
+    robustStats,
+    priceDrivers,
+    walletSkillByToken,
+    behaviouralBias,
+    negRiskReport,
+    makerPlan,
+    sessionVerification,
+  } = useLiveQuantDecision({
+    data,
+    currentMarket,
+    selectedTokenIdx: selectedToken,
+    wsBooks,
+    matchedMatch: esportsStreamData?.matchedMatch ?? null,
+    liveSportsScore,
+    bankrollUsd,
+    maxTradeUsd,
+  })
+  const wsCurrent = currentToken ? wsBooks[currentToken.tokenId] : undefined
+  const activeEdge = liveEdge ?? currentToken?.edge ?? null
+  const activeEventMatrix = liveEventMatrix ?? data?.eventMatrix
+  const activeEventIntel = liveEventIntel ?? data?.eventIntel ?? null
+
+  const baseAnalytics = currentToken?.analytics ?? null
+  const analytics: OrderBookAnalytics | null = useMemo(() => {
+    if (!baseAnalytics) return null
+    if (!wsCurrent || (wsCurrent.bids.length === 0 && wsCurrent.asks.length === 0)) return baseAnalytics
+    return {
+      ...baseAnalytics,
+      bestBid: wsCurrent.bestBid,
+      bestAsk: wsCurrent.bestAsk,
+      spread: wsCurrent.spread,
+      midpoint: wsCurrent.midpoint,
+      bidAskImbalance: wsCurrent.imbalance,
+      timestamp: wsCurrent.updatedAt,
+    }
+  }, [baseAnalytics, wsCurrent])
+
+  const bookSnapshot = useMemo(() => {
+    if (wsCurrent && (wsCurrent.bids.length > 0 || wsCurrent.asks.length > 0)) {
+      return {
+        bids: wsCurrent.bids,
+        asks: wsCurrent.asks,
+        bidLevels: wsCurrent.bids.length,
+        askLevels: wsCurrent.asks.length,
+      }
+    }
+    return currentToken?.bookSnapshot ?? null
+  }, [wsCurrent, currentToken])
+
+  const liveRecentTrades = useMemo(() => {
+    const httpTrades = currentToken?.recentTrades ?? []
+    const wsTrades = wsCurrent?.recentTrades ?? []
+    if (wsTrades.length === 0) return httpTrades
+    const merged = [...httpTrades, ...wsTrades.map(t => ({
+      price: t.price,
+      size: t.size,
+      side: t.side,
+      timestamp: t.timestamp,
+    }))]
+    return merged.slice(-80)
+  }, [currentToken?.recentTrades, wsCurrent?.recentTrades])
+
+  const hasLiveBook = Boolean((currentToken?.hasLiveBook ?? false) || (wsCurrent && (wsCurrent.bids.length > 0 || wsCurrent.asks.length > 0)))
 
   return (
     <div className="min-h-screen bg-[#06101f] text-white">
@@ -1446,7 +2527,18 @@ export function OrderbookDashboard() {
                 📡<span className='text-[2.5vw] font-black tracking-tight bg-linear-to-r from-sky-300 via-blue-300 to-violet-300 bg-clip-text text-transparent'>Real-Time Orderbook Analytics</span>
               </h1>
                 <div className="flex mt-2.5 items-center gap-3 shrink-0">
-                {isLive && (
+                {wsStats.connected ? (
+                  <div className="flex items-center gap-2 px-2.5 py-1 rounded-full border border-emerald-400/35 bg-emerald-500/10">
+                    <LiveDot active />
+                    <span className="text-xs font-mono font-bold text-emerald-300 tracking-wider">
+                      WS LIVE
+                      {wsStats.lastLatencyMs != null ? ` · ${wsStats.lastLatencyMs}ms` : ''}
+                      {wsStats.framesPerSec > 0 ? ` · ${wsStats.framesPerSec}/s` : ''}
+                      {sportsWsConnected ? ' · SCORE WS' : ''}
+                      {bo3WsConnected ? ' · BO3 WS' : ''}
+                    </span>
+                  </div>
+                ) : isLive && (
                   <>
                     <RefreshRing interval={REFRESH_INTERVAL} timeLeft={timeLeft} />
                     <div className="flex items-center gap-1.5">
@@ -1457,7 +2549,25 @@ export function OrderbookDashboard() {
                 )}
                 </div>
              </div>
-              <button onClick={()=>window.location.href=`${window.location.origin}`} className='inline-flex rounded-full border border-red-400/20 bg-red-400/10 px-3 py-1 text-[1vw] font-semibold uppercase tracking-[0.28em] text-red-300 cursor-pointer'>Main Page</button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={() => setShowEsportsStream(s => !s)}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold uppercase tracking-wider cursor-pointer transition ${
+                    showEsportsStream
+                      ? 'border-violet-400/50 bg-violet-500/25 text-violet-200'
+                      : 'border-white/15 bg-white/5 text-slate-300 hover:border-violet-400/40'
+                  }`}
+                >
+                  📺 {showEsportsStream ? 'Hide Stream' : 'Esports Stream'}
+                </button>
+                <button
+                  onClick={() => window.location.href = `${window.location.origin}/esports`}
+                  className='inline-flex rounded-full border border-amber-400/25 bg-amber-400/10 px-3 py-1 text-xs font-semibold uppercase tracking-wider text-amber-300 cursor-pointer'
+                >
+                  🎮 Scanner
+                </button>
+                <button onClick={()=>window.location.href=`${window.location.origin}`} className='inline-flex rounded-full border border-red-400/20 bg-red-400/10 px-3 py-1 text-[1vw] font-semibold uppercase tracking-[0.28em] text-red-300 cursor-pointer'>Main Page</button>
+              </div>
             </div>
           </div>
         </div>
@@ -1497,6 +2607,19 @@ export function OrderbookDashboard() {
             </div>
           )}
         </div>
+
+        {/* Live Esports Broadcast & Match Telemetry Panel */}
+        {showEsportsStream && (
+          <EsportsStreamPlayer
+            streams={esportsStreamData?.streams ?? []}
+            topLiveStreams={esportsStreamData?.topLiveStreams ?? []}
+            matchedMatch={esportsStreamData?.matchedMatch ?? null}
+            polymarketMidpoint={analytics?.midpoint ?? null}
+            eventKey={data?.eventSlug ?? ''}
+            title={data?.eventTitle ? `Live Stream · ${data.eventTitle}` : 'Live Esports Low-Latency Stream (~2-4s)'}
+            compact
+          />
+        )}
 
         {/* Error */}
         {error && (
@@ -1564,35 +2687,101 @@ export function OrderbookDashboard() {
                 </div>
               </div>
 
-              {/* Event-wide averages. Every label here says "Event Avg" because these
-                  are means across all tokens in the event — the same statistic the
-                  per-token cards show at a different scope. Two identically-labelled
-                  cards disagreeing was never two formulas fighting; it was one
-                  formula at two scopes with the scope left off the label. */}
+              {/* Institutional Event-Level Intelligence (Spoof-Filtered Liquidity-Weighted Skew,
+                  Real Whale & Split-Cluster USD Flow, Best Actionable Net Edge, and Latency Window) */}
               {data.summary.hasLiveData && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3 pt-3 border-t border-white/6">
                   <MetricCard
-                    label="Event Avg Imbalance"
-                    value={data.summary.eventAvgBidAskImbalance != null ? `${(data.summary.eventAvgBidAskImbalance * 100).toFixed(1)}%` : '—'}
-                    tone={data.summary.eventAvgBidAskImbalance != null && data.summary.eventAvgBidAskImbalance > 0 ? 'green' : 'red'}
+                    label="Event Smart Imbalance"
+                    value={
+                      activeEventIntel
+                        ? `${activeEventIntel.smartImbalance >= 0 ? '+' : ''}${(activeEventIntel.smartImbalance * 100).toFixed(1)}%`
+                        : '—'
+                    }
+                    sub={
+                      activeEventIntel?.completeSetArb
+                        ? `Arb +${activeEventIntel.completeSetArb.underroundCents.toFixed(1)}¢ · ${activeEventIntel.completeSetArb.marketTitle.slice(0, 26)}`
+                        : activeEventIntel?.strongestSkew
+                          ? `Top: ${activeEventIntel.strongestSkew.outcomeName} ${(activeEventIntel.strongestSkew.imbalance * 100).toFixed(0)}% · OFI ${(activeEventIntel.eventOfi * 100).toFixed(0)}%`
+                          : 'Liquidity-weighted, spoof-filtered'
+                    }
+                    tone={
+                      activeEventIntel && activeEventIntel.smartImbalance > 0.08
+                        ? 'green'
+                        : activeEventIntel && activeEventIntel.smartImbalance < -0.08
+                          ? 'red'
+                          : 'neutral'
+                    }
+                    icon="⚖️"
                   />
                   <MetricCard
-                    label="Event Avg Whale Activity"
-                    value={data.summary.eventAvgWhaleActivity != null ? `${data.summary.eventAvgWhaleActivity.toFixed(0)}/100` : '—'}
-                    tone={data.summary.eventAvgWhaleActivity != null && data.summary.eventAvgWhaleActivity > 50 ? 'amber' : 'neutral'}
+                    label="Event Whale & Clusters"
+                    value={
+                      activeEventIntel && activeEventIntel.totalWhaleClusterUsd >= 100
+                        ? `${activeEventIntel.netWhaleClusterUsd >= 0 ? '+' : '-'}${fmtUsd(Math.abs(activeEventIntel.netWhaleClusterUsd))}`
+                        : 'QUIET'
+                    }
+                    sub={
+                      activeEventIntel && activeEventIntel.totalWhaleClusterUsd >= 100
+                        ? `${activeEventIntel.dominantWhaleDirection} · ${activeEventIntel.clusterCount} clusters · ${activeEventIntel.whaleBookAlignment}`
+                        : 'No institutional splits or outliers'
+                    }
+                    tone={
+                      activeEventIntel?.dominantWhaleDirection === 'BUY'
+                        ? 'green'
+                        : activeEventIntel?.dominantWhaleDirection === 'SELL'
+                          ? 'red'
+                          : activeEventIntel?.dominantWhaleDirection === 'MIXED'
+                            ? 'amber'
+                            : 'neutral'
+                    }
                     icon="🐋"
                   />
                   <MetricCard
-                    label="Event Avg Volatility"
-                    value={data.summary.eventAvgVolatilityForecast != null ? `${data.summary.eventAvgVolatilityForecast.toFixed(2)}%` : '—'}
-                    tone={data.summary.eventAvgVolatilityForecast != null && data.summary.eventAvgVolatilityForecast > 8 ? 'red' : 'neutral'}
-                    icon="🌡"
+                    label="Best Event Net Edge"
+                    value={
+                      activeEventMatrix?.bestOpportunity
+                        ? `+${activeEventMatrix.bestOpportunity.netEdgeCents.toFixed(1)}¢`
+                        : '—'
+                    }
+                    sub={
+                      activeEventMatrix?.bestOpportunity
+                        ? `${activeEventMatrix.bestOpportunity.action.replace('_', ' ')} ${activeEventMatrix.bestOpportunity.outcomeName} ($${activeEventMatrix.bestOpportunity.recommendedUsd})`
+                        : 'No market clears fee hurdle'
+                    }
+                    tone={activeEventMatrix?.bestOpportunity ? 'green' : 'neutral'}
+                    icon="🎯"
                   />
                   <MetricCard
-                    label="Tokens Clearing Gates"
-                    value={`${data.summary.tokensClearingGates}/${data.summary.totalTokensAnalyzed}`}
-                    tone={data.summary.tokensClearingGates > 0 ? 'green' : 'neutral'}
-                    icon="🚦"
+                    label="Feed-to-Book Window"
+                    value={
+                      reactionWindow?.state === 'SNIPE_OPEN'
+                        ? 'SNIPE OPEN'
+                        : reactionWindow?.state === 'MAKERS_FADED'
+                          ? 'MAKERS FADED'
+                          : reactionWindow?.state === 'MODEL_EDGE'
+                            ? `+${reactionWindow.edgeCents.toFixed(1)}¢ EDGE`
+                            : reactionWindow?.state === 'PRICED_IN'
+                              ? 'PRICED IN'
+                              : 'MONITORING'
+                    }
+                    sub={
+                      sessionVerification.total > 0 && sessionVerification.hitRatePct != null
+                        ? `Lead Hit ${sessionVerification.hitRatePct.toFixed(0)}% (${sessionVerification.hits}/${sessionVerification.total})`
+                        : reactionWindow?.msSinceEvent != null
+                          ? `Score Δ ${(reactionWindow.msSinceEvent / 1000).toFixed(1)}s ago`
+                          : 'Waiting on score / book impulse'
+                    }
+                    tone={
+                      reactionWindow?.state === 'SNIPE_OPEN'
+                        ? 'green'
+                        : reactionWindow?.state === 'MAKERS_FADED'
+                          ? 'amber'
+                          : reactionWindow?.state === 'MODEL_EDGE'
+                            ? 'sky'
+                            : 'neutral'
+                    }
+                    icon="⚡"
                   />
                 </div>
               )}
@@ -1610,24 +2799,156 @@ export function OrderbookDashboard() {
               />
             )}
 
-            {/* THE SIGNAL — first thing under the selector, because it is the only
-                 block on the page that answers "should I trade". Everything below it
-                 describes the book; this decides. It renders the blocking gate rather
-                 than a score when the signal cannot fire, so a green number can never
-                 sit above a book that cannot fill an order. */}
+            {/* ═══ LIVE 50ms ACTION & EXECUTION TERMINAL ═════════════════════ */}
             {currentMarket && currentToken && (
+              <LiveExecutionTerminal
+                outcomeName={currentToken.outcomeName}
+                edge={activeEdge}
+                reactionWindow={reactionWindow}
+                markoutSummary={markoutSummary}
+                feedLag={feedLag}
+                truthEstimate={truthEstimate}
+                sessionHitRate={sessionVerification.hitRatePct}
+                sessionSamples={sessionVerification.total}
+                bankrollUsd={bankrollUsd}
+                maxTradeUsd={maxTradeUsd}
+                onChangeBankroll={setBankrollUsd}
+                onChangeMaxTrade={setMaxTradeUsd}
+              />
+            )}
+
+            {/* Cross-market execution ranking across all markets in this event */}
+            {activeEventMatrix && (
+              <EventActionMatrix
+                eventMatrix={activeEventMatrix}
+                markets={data.markets}
+                onSelectTarget={(mIdx, tIdx) => {
+                  setSelectedMarket(mIdx)
+                  setSelectedToken(tIdx)
+                }}
+              />
+            )}
+
+            {/* ═══ LIVE DUAL PROBABILITY CURVE & REAL MATCH WIN % ═══════════
+                 Polymarket-style multi-outcome probability curve (ALL / GAME / LIVE)
+                 overlaid with the exact real-time match/model probability line. */}
+            {currentMarket && (
               <div className="space-y-0">
-                <SectionTitle icon="🚦">Signal</SectionTitle>
-                <SignalPanel
-                  signal={currentToken.signal}
-                  outcomeName={currentToken.outcomeName}
-                  eventState={currentToken.eventState}
+                <SectionTitle icon="📈">Live Probability Curve & Real Match %</SectionTitle>
+                <LiveProbabilityCurve
+                  market={currentMarket}
+                  eventTitle={data.eventTitle}
+                  matchedMatch={esportsStreamData?.matchedMatch ?? null}
+                  liveSportsScore={liveSportsScore}
+                  feedLag={feedLag}
+                  truthEstimate={truthEstimate}
+                  walletSkillByToken={walletSkillByToken}
+                  computedAt={data.computedAt}
+                  liveStreamBooks={wsBooks}
+                  wsConnected={wsStats.connected}
+                  selectedTokenIndex={selectedToken}
+                  onSelectOutcome={setSelectedToken}
                 />
               </div>
             )}
 
-            {/* Top Holders — pooled across every market in the event (Ask 5).
-                 tokens is memoized inside TopHoldersPanel to prevent re-fetch on every CLOB refresh. */}
+            {/* ═══ BUY / SELL ORDERBOOK GRAPH & PRESSURE GAUGE ════════════════
+                 Interactive cumulative depth curve + DOM heatmap ladder with
+                 live edge overlay, whale markers, and recent tape prints. */}
+            {currentMarket && (
+              <div className="space-y-0">
+                <SectionTitle icon="📊">Orderbook Depth & Buy/Sell Pressure</SectionTitle>
+                {hasLiveBook && analytics && (bookSnapshot?.bids.length || bookSnapshot?.asks.length) ? (
+                  <OrderbookGraph
+                    tokenId={currentToken?.tokenId}
+                    outcomeName={currentToken?.outcomeName}
+                    bids={bookSnapshot?.bids ?? []}
+                    asks={bookSnapshot?.asks ?? []}
+                    midpoint={analytics.midpoint}
+                    bestBid={analytics.bestBid}
+                    bestAsk={analytics.bestAsk}
+                    spread={analytics.spread}
+                    imbalance={wsCurrent?.imbalance ?? analytics.bidAskImbalance}
+                    recentTrades={liveRecentTrades}
+                    whaleOrders={(analytics.whaleOrders ?? []).map(w => ({
+                      price: w.price,
+                      size: w.size,
+                      side: w.side as 'BUY' | 'SELL',
+                      modifiedZ: w.modifiedZ,
+                    }))}
+                    edgeDirection={activeEdge ? (activeEdge.direction === 'HOLD' ? 'FLAT' : activeEdge.direction) : undefined}
+                    edgeConviction={activeEdge?.conviction}
+                    teamPressures={(currentMarket.tokens ?? []).map((t, idx) => {
+                      const wsTok = wsBooks[t.tokenId]
+                      const bidsList = wsTok?.bids.length ? wsTok.bids : (t.bookSnapshot?.bids ?? [])
+                      const asksList = wsTok?.asks.length ? wsTok.asks : (t.bookSnapshot?.asks ?? [])
+                      const totalBidSize = bidsList.reduce((s, l) => s + l.size, 0)
+                      const totalAskSize = asksList.reduce((s, l) => s + l.size, 0)
+                      return {
+                        tokenId: t.tokenId,
+                        outcomeName: t.outcomeName,
+                        imbalance: wsTok?.imbalance ?? t.analytics?.bidAskImbalance ?? 0,
+                        totalBidSize,
+                        totalAskSize,
+                        isSelected: idx === selectedToken,
+                      }
+                    })}
+                    onSelectOutcome={(tid) => {
+                      const idx = (currentMarket.tokens ?? []).findIndex(t => t.tokenId === tid)
+                      if (idx >= 0) setSelectedToken(idx)
+                    }}
+                  />
+                ) : (
+                  <EmptyAnalytics />
+                )}
+              </div>
+            )}
+
+            {/* ═══ WHALE INTELLIGENCE (EVENT-SCOPED) ═══════════════════════════
+                 Per-outcome whale flow, multi-order accumulation alerts, whale
+                 vs order flow alignment, and top outlier prints. */}
+            {currentMarket && (
+              <div className="space-y-0">
+                <SectionTitle icon="🐋">Whale Intelligence</SectionTitle>
+                <WhaleAlertPanel
+                  allTokens={(currentMarket.tokens ?? []).map(t => ({
+                    outcomeName: t.outcomeName,
+                    tokenId: t.tokenId,
+                    analytics: t.analytics ? {
+                      whaleOrders: t.analytics.whaleOrders ?? [],
+                      whaleActivity: t.analytics.whaleActivity ?? 0,
+                      whaleSampleSize: t.analytics.whaleSampleSize ?? 0,
+                      whaleGateReason: t.analytics.whaleGateReason,
+                      netOrderFlow: t.analytics.netOrderFlow ?? 0,
+                      buyVolume: t.analytics.buyVolume ?? 0,
+                      sellVolume: t.analytics.sellVolume ?? 0,
+                      tradeCount: t.analytics.tradeCount ?? 0,
+                    } : null,
+                  }))}
+                  edgeDirection={activeEdge ? (activeEdge.direction === 'HOLD' ? 'FLAT' : activeEdge.direction) : undefined}
+                  edgeConviction={activeEdge?.conviction}
+                  walletSkillByToken={walletSkillByToken}
+                />
+              </div>
+            )}
+
+            {/* Live Microstructure (Spoof-Filtered OFI, VPIN/VSIP, Hawkes Burst, Guard) + Cost Ladder */}
+            {currentMarket && hasLiveBook && analytics && (
+              <MicrostructureAlphaPanel
+                a={analytics}
+                edge={activeEdge}
+                cancelSkew={wsCurrent?.cancelSkew ?? 0}
+                markoutSummary={markoutSummary}
+                robustStats={robustStats}
+                priceDrivers={priceDrivers}
+                makerPlan={makerPlan}
+                negRiskReport={negRiskReport}
+                behaviouralBias={behaviouralBias}
+                debugMode={debugMode}
+              />
+            )}
+
+            {/* Top Holders — pooled across every market in the event. */}
             {currentMarket && currentMarket.conditionId && (
               <div className="space-y-0">
                 <SectionTitle icon="👑">Top Share Holders</SectionTitle>
@@ -1636,23 +2957,6 @@ export function OrderbookDashboard() {
                   tokens={(currentMarket.tokens ?? []).map(t => ({ tokenId: t.tokenId, outcomeName: t.outcomeName }))}
                   eventSlug={data.eventSlug}
                 />
-              </div>
-            )}
-
-            {/* Analytics */}
-            {currentMarket && (
-              <div>
-                {hasLiveBook && analytics ? (
-                  <AnalyticsPanel
-                    a={analytics}
-                    bids={bookSnapshot?.bids ?? []}
-                    asks={bookSnapshot?.asks ?? []}
-                    outcomeName={currentToken?.outcomeName ?? ''}
-                    allTokens={(currentMarket.tokens ?? []).map(t => ({ outcomeName: t.outcomeName, analytics: t.analytics }))}
-                  />
-                ) : (
-                  <EmptyAnalytics />
-                )}
               </div>
             )}
           </div>

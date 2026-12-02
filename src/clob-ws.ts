@@ -151,7 +151,61 @@ export interface PriceChangeFrame {
   price_changes: PriceChange[]
 }
 
-type Frame = BookFrame | PriceChangeFrame | { event_type?: string; [k: string]: unknown }
+export interface LastTradePriceFrame {
+  event_type: 'last_trade_price'
+  asset_id: string
+  market?: string
+  price: string
+  size: string
+  side: 'BUY' | 'SELL'
+  fee_rate_bps?: string
+  timestamp: string | number
+}
+
+export interface BestBidAskFrame {
+  event_type: 'best_bid_ask'
+  asset_id: string
+  market?: string
+  best_bid: string
+  best_ask: string
+  spread?: string
+  timestamp: string | number
+}
+
+export interface TickSizeChangeFrame {
+  event_type: 'tick_size_change'
+  asset_id: string
+  market?: string
+  old_tick_size: string
+  new_tick_size: string
+  timestamp?: string | number
+}
+
+export interface WsTradeEvent {
+  tokenId: string
+  price: number
+  size: number
+  side: 'BUY' | 'SELL'
+  feeRateBps: number
+  venueTs: number
+  localTs: number
+}
+
+export interface RawFrameEvent {
+  scopeId: string
+  kind: 'clob_book' | 'clob_price_change' | 'clob_last_trade_price' | 'clob_tick_size_change'
+  frame: unknown
+  arrivalTs: number
+  venueTs: number | null
+}
+
+type Frame =
+  | BookFrame
+  | PriceChangeFrame
+  | LastTradePriceFrame
+  | BestBidAskFrame
+  | TickSizeChangeFrame
+  | { event_type?: string; [k: string]: unknown }
 
 /** Wire numbers arrive as strings. A non-numeric one is dropped, never coerced to 0. */
 function num(v: unknown): number | null {
@@ -252,22 +306,93 @@ export function applyPriceChangeFrame(
   return touched
 }
 
+/**
+ * Record an aggressive fill from `last_trade_price` onto the book and trade ring.
+ * Requires `custom_feature_enabled: true` in the subscription payload.
+ */
+export function applyLastTradePriceFrame(
+  books: Map<string, LiveBook>,
+  trades: Map<string, WsTradeEvent[]>,
+  f: LastTradePriceFrame,
+  tracked: (tokenId: string) => boolean,
+  now = Date.now(),
+  maxTrades = 200,
+): WsTradeEvent | null {
+  const tokenId = f.asset_id
+  if (!tokenId || !tracked(tokenId)) return null
+  const price = num(f.price)
+  const size = num(f.size)
+  if (price == null || size == null || size <= 0) return null
+  const side = f.side === 'BUY' || f.side === 'SELL' ? f.side : null
+  if (!side) return null
+
+  const ev: WsTradeEvent = {
+    tokenId,
+    price,
+    size,
+    side,
+    feeRateBps: num(f.fee_rate_bps) ?? 0,
+    venueTs: num(f.timestamp) ?? now,
+    localTs: now,
+  }
+
+  let ring = trades.get(tokenId)
+  if (!ring) {
+    ring = []
+    trades.set(tokenId, ring)
+  }
+  ring.push(ev)
+  if (ring.length > maxTrades) ring.shift()
+
+  const b = books.get(tokenId)
+  if (b) {
+    b.lastTradePrice = price
+    b.localTs = now
+    b.venueTs = ev.venueTs
+  }
+  return ev
+}
+
+/**
+ * Update dynamic tick size when price crosses extreme bands (>0.96 or <0.04).
+ */
+export function applyTickSizeChangeFrame(
+  books: Map<string, LiveBook>,
+  f: TickSizeChangeFrame,
+  now = Date.now(),
+): { tokenId: string; oldTick: number | null; newTick: number } | null {
+  const b = books.get(f.asset_id)
+  const newTick = num(f.new_tick_size)
+  if (!b || newTick == null || newTick <= 0) return null
+  const oldTick = num(f.old_tick_size) ?? b.tickSize
+  b.tickSize = newTick
+  b.localTs = now
+  return { tokenId: f.asset_id, oldTick, newTick }
+}
+
 // ---------------------------------------------------------------------------
 // The feed
 // ---------------------------------------------------------------------------
 
 export declare interface ClobMarketFeed {
   on(e: 'book', l: (tokenId: string, reading: BookReading) => void): this
+  on(e: 'trade', l: (tokenId: string, trade: WsTradeEvent) => void): this
+  on(e: 'tick_size', l: (tokenId: string, oldTick: number | null, newTick: number) => void): this
   on(e: 'desync', l: (tokenId: string, reason: string) => void): this
+  on(e: 'raw_frame', l: (ev: RawFrameEvent) => void): this
   on(e: 'status', l: (s: { connected: boolean; tokens: number; reason: string }) => void): this
   emit(e: 'book', tokenId: string, reading: BookReading): boolean
+  emit(e: 'trade', tokenId: string, trade: WsTradeEvent): boolean
+  emit(e: 'tick_size', tokenId: string, oldTick: number | null, newTick: number): boolean
   emit(e: 'desync', tokenId: string, reason: string): boolean
+  emit(e: 'raw_frame', ev: RawFrameEvent): boolean
   emit(e: 'status', s: { connected: boolean; tokens: number; reason: string }): boolean
 }
 
 export class ClobMarketFeed extends EventEmitter {
   private ws: WebSocket | null = null
   private readonly books = new Map<string, LiveBook>()
+  private readonly trades = new Map<string, WsTradeEvent[]>()
   /** tokenId -> how many callers want it. A token is unsubscribed at zero. */
   private readonly refs = new Map<string, number>()
   private attempt = 0
@@ -314,11 +439,17 @@ export class ClobMarketFeed extends EventEmitter {
       if (n <= 1) {
         this.refs.delete(id)
         this.books.delete(id)
+        this.trades.delete(id)
       } else {
         this.refs.set(id, n - 1)
       }
     }
     if (this.refs.size === 0) this.disconnect('no subscribers')
+  }
+
+  /** Recent real-time aggressive trade prints received over the WebSocket. */
+  getRecentTrades(tokenId: string): WsTradeEvent[] {
+    return [...(this.trades.get(tokenId) ?? [])]
   }
 
   /**
@@ -452,7 +583,11 @@ export class ClobMarketFeed extends EventEmitter {
   private sendSubscribe(): void {
     if (!this.connected || this.refs.size === 0) return
     try {
-      this.ws?.send(JSON.stringify({ assets_ids: this.trackedTokens, type: 'market' }))
+      this.ws?.send(JSON.stringify({
+        assets_ids: this.trackedTokens,
+        type: 'market',
+        custom_feature_enabled: true,
+      }))
     } catch { /* onclose handles it */ }
   }
 
@@ -482,9 +617,61 @@ export class ClobMarketFeed extends EventEmitter {
     for (const f of frames) {
       if (f.event_type === 'book') {
         const id = applyBookFrame(this.books, f as BookFrame, (t) => this.refs.has(t), now)
-        if (id) touched.add(id)
+        if (id) {
+          touched.add(id)
+          const rawEv: RawFrameEvent = {
+            scopeId: id,
+            kind: 'clob_book',
+            frame: f,
+            arrivalTs: now,
+            venueTs: num((f as BookFrame).timestamp),
+          }
+          this.emit('raw_frame', rawEv)
+        }
       } else if (f.event_type === 'price_change') {
-        for (const id of applyPriceChangeFrame(this.books, f as PriceChangeFrame, now)) touched.add(id)
+        const pc = f as PriceChangeFrame
+        const changedIds = applyPriceChangeFrame(this.books, pc, now)
+        if (changedIds.length > 0) {
+          const uniq = new Set(changedIds)
+          for (const id of uniq) {
+            touched.add(id)
+            const rawEv: RawFrameEvent = {
+              scopeId: id,
+              kind: 'clob_price_change',
+              frame: f,
+              arrivalTs: now,
+              venueTs: num(pc.timestamp),
+            }
+            this.emit('raw_frame', rawEv)
+          }
+        }
+      } else if (f.event_type === 'last_trade_price') {
+        const ev = applyLastTradePriceFrame(this.books, this.trades, f as LastTradePriceFrame, (t) => this.refs.has(t), now)
+        if (ev) {
+          this.emit('trade', ev.tokenId, ev)
+          const rawEv: RawFrameEvent = {
+            scopeId: ev.tokenId,
+            kind: 'clob_last_trade_price',
+            frame: f,
+            arrivalTs: now,
+            venueTs: ev.venueTs,
+          }
+          this.emit('raw_frame', rawEv)
+        }
+      } else if (f.event_type === 'tick_size_change') {
+        const tsc = f as TickSizeChangeFrame
+        const res = applyTickSizeChangeFrame(this.books, tsc, now)
+        if (res) {
+          this.emit('tick_size', res.tokenId, res.oldTick, res.newTick)
+          const rawEv: RawFrameEvent = {
+            scopeId: res.tokenId,
+            kind: 'clob_tick_size_change',
+            frame: f,
+            arrivalTs: now,
+            venueTs: num(tsc.timestamp),
+          }
+          this.emit('raw_frame', rawEv)
+        }
       }
     }
 

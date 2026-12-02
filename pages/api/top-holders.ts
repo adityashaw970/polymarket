@@ -1,8 +1,8 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
-import { polymarketAPI } from '../../polymarket-api'
 import { cache } from '../../cache'
-import { createSuccessResponse, createErrorResponse, pLimit } from '../../utils'
-import { APIResponse, GammaMarket, holderLabel } from '../../types'
+import { polymarketAPI, fetchDataApiV2 } from '../../polymarket-api'
+import { computeTrueWalletWinRate, createSuccessResponse, createErrorResponse, pLimit, type WalletWinRateStats } from '../../utils'
+import { APIResponse, GammaMarket, holderLabel, type UserPosition } from '../../types'
 
 // Event-wide mode pools holders across every market in an event, then enriches
 // up to 100 wallets — more upstream calls than the single-market path, so give
@@ -33,10 +33,18 @@ export interface TopHolder {
   profileUrl: string
   totalPredictions: number
   joinedDate: number
-  /** Number of markets where the user redeemed (won) */
+  /** Number of settled winning markets (realized net PnL > $0.01) */
   redeemCount: number
-  /** Win rate = redeemCount / totalPredictions (0–1), or -1 if unknown */
+  /** Real directional settled-market win rate in [0, 1] (excludes >=98c bond farms when >=3 real markets exist), or -1 */
   winRate: number
+  winCount?: number
+  lossCount?: number
+  settledMarkets?: number
+  rawWinRate?: number
+  allWins?: number
+  allLosses?: number
+  dollarWinRate?: number
+  profitFactor?: number | null
   // ── Event-wide mode only ──
   // Which market the wallet's representative (largest) position sits in, plus
   // how many of the event's markets it holds. Undefined in single-market mode,
@@ -82,18 +90,44 @@ function toNum(v: unknown): number {
 
 const POLY_LAUNCH_MS = new Date('2020-10-01').getTime()
 
-/**
- * Fetch live user data from the Data API:
- * - totalPredictions: number of distinct markets the user has positions in
- * - joinedDate: timestamp of their earliest trade (first on-chain activity)
- * - avgBuyPrice / totalCost / unrealizedPnl: from the positions endpoint for this market
- */
-async function fetchUserLiveData(
+const EMPTY_WIN_RATE_STATS: WalletWinRateStats = {
+  winRate: -1,
+  rawWinRate: -1,
+  dollarWinRate: -1,
+  profitFactor: null,
+  wins: 0,
+  losses: 0,
+  settledMarkets: 0,
+  realWins: 0,
+  realLosses: 0,
+  realSettledMarkets: 0,
+  winUsd: 0,
+  lossUsd: 0,
+  realizedPnl: 0,
+}
+
+async function fetchTrueWinRateStats(
   proxyWallet: string,
-  conditionId: string,
-  tokenId: string,
-  opts?: { includeWinRate?: boolean },
-): Promise<{
+  maxPages = 3,
+): Promise<WalletWinRateStats> {
+  const key = `wallet-winrate-v3:${proxyWallet.toLowerCase()}`
+  const cached = cache.get<WalletWinRateStats>(key)
+  if (cached) return cached
+
+  // Polymarket omits unredeemed $0 losing tokens from CLOSED (they stay in OPEN
+  // with redeemable: true, current_price: 0, total_pnl < 0). Reconcile both.
+  const [closed, openAll] = await Promise.all([
+    polymarketAPI.getClosedPositions({ user: proxyWallet, limit: 500, maxPages }).catch((): UserPosition[] => []),
+    polymarketAPI.getPositions({ user: proxyWallet, limit: 500 }).catch((): UserPosition[] => []),
+  ])
+  const stats = computeTrueWalletWinRate(closed, openAll)
+  if (stats.settledMarkets > 0) {
+    cache.set(key, stats, 10 * 60 * 1000)
+  }
+  return stats
+}
+
+interface UserLiveData {
   totalPredictions: number
   joinedDate: number
   avgBuyPrice: number
@@ -102,11 +136,31 @@ async function fetchUserLiveData(
   tradeCount: number
   redeemCount: number
   winRate: number
-}> {
-  // Event-wide mode drops win rate (the orderbook no longer shows it), so we
-  // skip the extra REDEEM activity call for all 100 pooled wallets.
+  winCount: number
+  lossCount: number
+  settledMarkets: number
+  rawWinRate: number
+  allWins: number
+  allLosses: number
+  dollarWinRate: number
+  profitFactor: number | null
+}
+
+/**
+ * Fetch live user data from the Data API:
+ * - totalPredictions: number of distinct markets the user has positions in
+ * - joinedDate: timestamp of their earliest trade (first on-chain activity)
+ * - avgBuyPrice / totalCost / unrealizedPnl: from the positions endpoint for this market
+ * - winRate / dollarWinRate / profitFactor: true net-realized-PnL stats across CLOSED + settled OPEN markets
+ */
+async function fetchUserLiveData(
+  proxyWallet: string,
+  conditionId: string,
+  tokenId: string,
+  opts?: { includeWinRate?: boolean; winRateMaxPages?: number },
+): Promise<UserLiveData> {
   const includeWinRate = opts?.includeWinRate !== false
-  const defaultResult = {
+  const defaultResult: UserLiveData = {
     totalPredictions: 0,
     joinedDate: 0,
     avgBuyPrice: 0,
@@ -115,16 +169,26 @@ async function fetchUserLiveData(
     tradeCount: 0,
     redeemCount: 0,
     winRate: -1,
+    winCount: 0,
+    lossCount: 0,
+    settledMarkets: 0,
+    rawWinRate: -1,
+    allWins: 0,
+    allLosses: 0,
+    dollarWinRate: -1,
+    profitFactor: null,
   }
 
   try {
-    const [tradedCountResult, marketPositionResult, earliestActivityResult, marketTradesResult, redeemActivityResult] =
+    const [tradedCountResult, marketPositionResult, earliestActivityResult, marketTradesResult, winStatsResult] =
       await Promise.allSettled([
         fetchTradedCount(proxyWallet),
         polymarketAPI.getPositions({ user: proxyWallet, market: conditionId, limit: 10 }),
         fetchEarliestActivityTimestamp(proxyWallet),
         polymarketAPI.getTrades({ user: proxyWallet, market: conditionId, side: 'BUY', limit: 500, sortBy: 'timestamp', sortDirection: 'desc' }),
-        includeWinRate ? fetchRedeemCount(proxyWallet) : Promise.resolve(0),
+        includeWinRate
+          ? fetchTrueWinRateStats(proxyWallet, opts?.winRateMaxPages ?? 3)
+          : Promise.resolve<WalletWinRateStats>(EMPTY_WIN_RATE_STATS),
       ])
 
     const totalPredictions =
@@ -133,18 +197,14 @@ async function fetchUserLiveData(
     let avgBuyPrice = 0
     let totalCost = 0
     let unrealizedPnl = 0
+    const openPosList = marketPositionResult.status === 'fulfilled' ? marketPositionResult.value : []
 
-    if (marketPositionResult.status === 'fulfilled' && marketPositionResult.value.length > 0) {
-      // ✅ Filter to only the position matching THIS specific tokenId/outcome
-      const positions = marketPositionResult.value
-      const matchingPos = positions.find(p => p.asset === tokenId) ?? positions[0]
-
-      // ✅ Use avgPrice directly from API — don't recompute it
+    if (openPosList.length > 0) {
+      const matchingPos = openPosList.find(p => p.asset === tokenId) ?? openPosList[0]
       avgBuyPrice = toNum(matchingPos.avgPrice)
       totalCost = toNum(matchingPos.initialValue)
       unrealizedPnl = toNum(matchingPos.cashPnl)
     } else if (marketTradesResult.status === 'fulfilled' && marketTradesResult.value.length > 0) {
-      // Fallback: aggregate BUY trades for this specific token
       const trades = marketTradesResult.value.filter(t =>
         !tokenId || t.asset === tokenId
       )
@@ -163,146 +223,90 @@ async function fetchUserLiveData(
       joinedDate = earliestActivityResult.value
     }
 
-    const redeemCount =
-      includeWinRate && redeemActivityResult.status === 'fulfilled' ? redeemActivityResult.value : 0
+    const winStats = winStatsResult.status === 'fulfilled'
+      ? winStatsResult.value
+      : EMPTY_WIN_RATE_STATS
+    const useReal = winStats.realSettledMarkets >= 3
 
-    // Win rate: redeems / totalPredictions. -1 means insufficient data — also
-    // used to mark event-wide mode, where win rate is intentionally not fetched.
-    const winRate = includeWinRate
-      ? totalPredictions > 0 ? Math.min(1, redeemCount / totalPredictions) : -1
-      : -1
-
-    return { totalPredictions, joinedDate, avgBuyPrice, totalCost, unrealizedPnl, tradeCount, redeemCount, winRate }
+    return {
+      totalPredictions,
+      joinedDate,
+      avgBuyPrice,
+      totalCost,
+      unrealizedPnl,
+      tradeCount,
+      redeemCount: winStats.wins,
+      winRate: winStats.winRate,
+      winCount: useReal ? winStats.realWins : winStats.wins,
+      lossCount: useReal ? winStats.realLosses : winStats.losses,
+      settledMarkets: useReal ? winStats.realSettledMarkets : winStats.settledMarkets,
+      rawWinRate: winStats.rawWinRate,
+      allWins: winStats.wins,
+      allLosses: winStats.losses,
+      dollarWinRate: winStats.dollarWinRate,
+      profitFactor: winStats.profitFactor,
+    }
   } catch {
     return defaultResult
   }
 }
 
 /**
- * Fetch the number of markets the user has successfully redeemed (won) from.
- * We hit the /activity endpoint filtered by type=REDEEM and count distinct conditionIds.
+ * Holders for one outcome token. Data API v2 /holders filters by `condition`
+ * and returns one bucket per outcome token; keep the bucket matching `tokenId`
+ * (falling back to the outcome index when the token can't be matched).
  */
-async function fetchRedeemCount(proxyWallet: string): Promise<number> {
-  try {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 6_000)
-    try {
-      const url =
-        `https://data-api.polymarket.com/activity` +
-        `?user=${encodeURIComponent(proxyWallet)}` +
-        `&type=REDEEM` +
-        `&limit=500` +
-        `&sortBy=TIMESTAMP&sortDirection=DESC`
-      const payload = await fetch(url, {
-        headers: { Accept: 'application/json', 'User-Agent': 'PolymarketTracker/1.0' },
-        signal: controller.signal,
-      }).then(r => r.json()) as unknown
-
-      if (!Array.isArray(payload)) return 0
-
-      // Count distinct conditionIds that were redeemed (each unique market = one win)
-      const distinctMarkets = new Set<string>()
-      for (const item of payload as Record<string, unknown>[]) {
-        const cid = typeof item.conditionId === 'string' ? item.conditionId : ''
-        if (cid) distinctMarkets.add(cid)
-      }
-      return distinctMarkets.size
-    } finally {
-      clearTimeout(timer)
-    }
-  } catch {
-    return 0
-  }
-}
-
 async function fetchHoldersForToken(
   conditionId: string,
   tokenId: string,
   outcomeIndex: number,
   limit: number,
 ): Promise<RawHolder[]> {
-  const primaryUrl =
-    `https://data-api.polymarket.com/holders` +
-    `?asset=${encodeURIComponent(tokenId)}` +
-    `&limit=${limit + 20}` +
-    `&sortBy=amount&sortDirection=desc`
-
-  const controller1 = new AbortController()
-  const timer1 = setTimeout(() => controller1.abort(), 5_000)
   try {
-    const payload = await fetch(primaryUrl, {
-      headers: { Accept: 'application/json', 'User-Agent': 'PolymarketTracker/1.0' },
-      signal: controller1.signal,
-    }).then(r => r.json()) as unknown
-
-    if (Array.isArray(payload) && payload.length > 0) {
-      const holders: RawHolder[] = []
-      for (const item of payload as unknown[]) {
-        if (!item || typeof item !== 'object') continue
-        const obj = item as Record<string, unknown>
-        if ('proxyWallet' in obj) {
-          holders.push(obj as unknown as RawHolder)
-        } else if ('holders' in obj && Array.isArray((obj as Record<string, unknown[]>).holders)) {
-          const bucket = obj as { holders: RawHolder[] }
-          holders.push(...bucket.holders)
-        }
-      }
-      if (holders.length > 0) return holders
-    }
-  } catch { /* fallthrough */ } finally {
-    clearTimeout(timer1)
-  }
-
-  const fallbackUrl =
-    `https://data-api.polymarket.com/holders` +
-    `?market=${encodeURIComponent(conditionId)}` +
-    `&limit=${(limit + 20) * 4}` +
-    `&sortBy=amount&sortDirection=desc`
-
-  const controller2 = new AbortController()
-  const timer2 = setTimeout(() => controller2.abort(), 5_000)
-  try {
-    const payload = await fetch(fallbackUrl, {
-      headers: { Accept: 'application/json', 'User-Agent': 'PolymarketTracker/1.0' },
-      signal: controller2.signal,
-    }).then(r => r.json()) as unknown
-
-    if (!Array.isArray(payload)) return []
+    const page = await fetchDataApiV2(
+      '/v2/holders',
+      { condition: conditionId, limit: limit + 20 },
+      { timeoutMs: 6_000 },
+    )
 
     const all: RawHolder[] = []
-    for (const item of payload as unknown[]) {
-      if (!item || typeof item !== 'object') continue
-      const obj = item as Record<string, unknown>
-
-      if ('holders' in obj && Array.isArray((obj as { holders: unknown[] }).holders)) {
-        const bucket = obj as { token?: string; asset?: string; holders: RawHolder[] }
-        const bucketToken = bucket.token ?? bucket.asset ?? ''
-        if (!tokenId || bucketToken === tokenId || bucketToken.toLowerCase() === tokenId.toLowerCase()) {
-          all.push(...bucket.holders)
-        }
-      } else if ('proxyWallet' in obj) {
-        const h = obj as unknown as RawHolder
-        if (h.outcomeIndex === outcomeIndex || !tokenId) {
-          all.push(h)
-        }
-      }
+    const matched: RawHolder[] = []
+    for (const obj of page.rows) {
+      if (!Array.isArray((obj as { holders?: unknown }).holders)) continue
+      const bucket = obj as { token?: string; asset?: string; holders: RawHolder[] }
+      const bucketToken = String(bucket.token ?? bucket.asset ?? '')
+      all.push(...bucket.holders)
+      if (tokenId && bucketToken.toLowerCase() === tokenId.toLowerCase()) matched.push(...bucket.holders)
     }
+    if (matched.length > 0) return matched
 
-    if (all.length === 0) {
-      for (const item of payload as unknown[]) {
-        if (!item || typeof item !== 'object') continue
-        const obj = item as Record<string, unknown>
-        if ('proxyWallet' in obj) all.push(obj as unknown as RawHolder)
-        else if ('holders' in obj && Array.isArray((obj as { holders: unknown[] }).holders)) {
-          all.push(...(obj as { holders: RawHolder[] }).holders)
-        }
-      }
-    }
+    const byIndex = all.filter(h => h.outcomeIndex === outcomeIndex)
+    return byIndex.length > 0 ? byIndex : all
+  } catch {
+    return []
+  }
+}
 
-    const filtered = all.filter(h => h.outcomeIndex === outcomeIndex)
-    return filtered.length > 0 ? filtered : all
-  } catch { return [] } finally {
-    clearTimeout(timer2)
+/** Prediction count from Data API v2 /user-stats (replaces retired /traded). */
+async function fetchTradedCount(proxyWallet: string): Promise<number> {
+  try {
+    return await polymarketAPI.getTradedCount(proxyWallet)
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * Wallet join date (ms). v2 /activity is newest-first only, so the old
+ * "earliest activity row" trick no longer works; /user-stats exposes the real
+ * join date directly.
+ */
+async function fetchEarliestActivityTimestamp(proxyWallet: string): Promise<number> {
+  try {
+    const stats = await polymarketAPI.getUserStats(proxyWallet)
+    return stats?.joinedAt ?? 0
+  } catch {
+    return 0
   }
 }
 
@@ -310,38 +314,6 @@ async function fetchHoldersForToken(
  * Fetch the current midpoint price for a token from the CLOB API.
  * Returns 0 on failure.
  */
-async function fetchTradedCount(proxyWallet: string): Promise<number> {
-  try {
-    const res = await fetch(
-      `https://data-api.polymarket.com/traded?user=${encodeURIComponent(proxyWallet)}`,
-      { headers: { Accept: 'application/json', 'User-Agent': 'PolymarketTracker/1.0' } }
-    ).then(r => r.json()) as { traded?: number }
-    return toNum(res?.traded)
-  } catch {
-    return 0
-  }
-}
-
-async function fetchEarliestActivityTimestamp(proxyWallet: string): Promise<number> {
-  try {
-    const res = await fetch(
-      `https://data-api.polymarket.com/activity?user=${encodeURIComponent(proxyWallet)}` +
-      `&limit=1&sortBy=TIMESTAMP&sortDirection=ASC`,
-      { headers: { Accept: 'application/json', 'User-Agent': 'PolymarketTracker/1.0' } }
-    ).then(r => r.json()) as unknown
-
-    if (Array.isArray(res) && res.length > 0) {
-      const raw = toNum((res[0] as { timestamp?: number }).timestamp)
-      if (raw <= 0) return 0
-      // Data API /activity returns seconds, not ms — normalize defensively
-      return raw < 1e12 ? raw * 1000 : raw
-    }
-    return 0
-  } catch {
-    return 0
-  }
-}
-
 async function fetchCurrentPrice(tokenId: string): Promise<number> {
   if (!tokenId) return 0
   try {
@@ -410,6 +382,14 @@ async function fetchOutcomeHolders(
           joinedDate: liveData.joinedDate,
           redeemCount: liveData.redeemCount,
           winRate: liveData.winRate,
+          winCount: liveData.winCount,
+          lossCount: liveData.lossCount,
+          settledMarkets: liveData.settledMarkets,
+          rawWinRate: liveData.rawWinRate,
+          allWins: liveData.allWins,
+          allLosses: liveData.allLosses,
+          dollarWinRate: liveData.dollarWinRate,
+          profitFactor: liveData.profitFactor,
         }
         return { status: 'fulfilled' as const, value: holder }
       } catch (err) {
@@ -516,30 +496,19 @@ function makeLeg(h: RawHolder, outcomeIndex: number, market: EventMarket): Poole
  * the 60s cache retries — rather than a fabricated stand-in.
  */
 async function fetchMarketHoldersAllOutcomes(market: EventMarket, limit: number): Promise<PooledLeg[]> {
-  const url =
-    `https://data-api.polymarket.com/holders` +
-    `?market=${encodeURIComponent(market.conditionId)}` +
-    `&limit=${limit}` +
-    `&sortBy=amount&sortDirection=desc`
-
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 6_000)
   try {
-    const payload = await fetch(url, {
-      headers: { Accept: 'application/json', 'User-Agent': 'PolymarketTracker/1.0' },
-      signal: controller.signal,
-    }).then(r => r.json()) as unknown
-
-    if (!Array.isArray(payload)) return []
+    // Data API v2: one /holders?condition= call returns a bucket per outcome token.
+    const page = await fetchDataApiV2(
+      '/v2/holders',
+      { condition: market.conditionId, limit },
+      { timeoutMs: 6_000 },
+    )
 
     const legs: PooledLeg[] = []
-    for (const item of payload as unknown[]) {
-      if (!item || typeof item !== 'object') continue
-      const obj = item as Record<string, unknown>
-
-      if ('holders' in obj && Array.isArray((obj as { holders: unknown[] }).holders)) {
+    for (const obj of page.rows) {
+      if (Array.isArray((obj as { holders?: unknown }).holders)) {
         const bucket = obj as { token?: string; asset?: string; holders: RawHolder[] }
-        const bucketToken = bucket.token ?? bucket.asset ?? ''
+        const bucketToken = String(bucket.token ?? bucket.asset ?? '')
         const oiFromToken = market.tokenIds.findIndex(
           t => t === bucketToken || t.toLowerCase() === bucketToken.toLowerCase(),
         )
@@ -558,19 +527,10 @@ async function fetchMarketHoldersAllOutcomes(market: EventMarket, limit: number)
     return legs
   } catch {
     return []
-  } finally {
-    clearTimeout(timer)
   }
 }
 
-function holderFromLeg(rep: PooledLeg, rank: number, marketCount: number, liveData?: {
-  totalPredictions: number
-  joinedDate: number
-  avgBuyPrice: number
-  totalCost: number
-  unrealizedPnl: number
-  tradeCount: number
-}): TopHolder {
+function holderFromLeg(rep: PooledLeg, rank: number, marketCount: number, liveData?: UserLiveData): TopHolder {
   return {
     rank,
     proxyWallet: rep.proxyWallet,
@@ -587,8 +547,16 @@ function holderFromLeg(rep: PooledLeg, rank: number, marketCount: number, liveDa
     profileUrl: `https://polymarket.com/profile/${rep.proxyWallet}`,
     totalPredictions: liveData?.totalPredictions ?? 0,
     joinedDate: liveData?.joinedDate ?? 0,
-    redeemCount: 0,
-    winRate: -1,
+    redeemCount: liveData?.redeemCount ?? 0,
+    winRate: liveData?.winRate ?? -1,
+    winCount: liveData?.winCount ?? 0,
+    lossCount: liveData?.lossCount ?? 0,
+    settledMarkets: liveData?.settledMarkets ?? 0,
+    rawWinRate: liveData?.rawWinRate ?? -1,
+    allWins: liveData?.allWins ?? 0,
+    allLosses: liveData?.allLosses ?? 0,
+    dollarWinRate: liveData?.dollarWinRate ?? -1,
+    profitFactor: liveData?.profitFactor ?? null,
     marketTitle: rep.marketTitle,
     marketSlug: rep.marketSlug,
     eventSlug: rep.eventSlug,
@@ -652,18 +620,23 @@ async function fetchEventTopHolders(eventSlug: string, limit: number): Promise<T
     .sort((a, b) => b.rep.shares - a.rep.shares)
     .slice(0, limit)
 
-  // Enrich only the top `limit` wallets — drop the win-rate/redeem call.
+  // Enrich all ranked holders with live position stats and real settled win rate
+  // (results are cached 10m per wallet; pages 1-3 fetch up to 1,500 closed rows,
+  // deeper pages fetch up to 1,000 closed rows + 500 open rows for fast pagination).
   const holders = await pLimit(
     ranked.map((entry, idx) => async () => {
       const { rep, markets: mkts } = entry
       try {
-        const liveData = await fetchUserLiveData(rep.proxyWallet, rep.conditionId, rep.tokenId, { includeWinRate: false })
+        const liveData = await fetchUserLiveData(rep.proxyWallet, rep.conditionId, rep.tokenId, {
+          includeWinRate: true,
+          winRateMaxPages: idx < 45 ? 3 : 2,
+        })
         return holderFromLeg(rep, idx + 1, mkts.size, liveData)
       } catch {
         return holderFromLeg(rep, idx + 1, mkts.size)
       }
     }),
-    5,
+    8,
   )
 
   holders.forEach((h, i) => { h.rank = i + 1 })
@@ -691,7 +664,7 @@ export default async function handler(
   const eventSlug = typeof req.query.eventSlug === 'string' ? req.query.eventSlug.trim() : ''
   if (eventSlug) {
     const eventLimit = Math.min(100, Math.max(1, Number.parseInt((req.query.limit as string) || '100', 10)))
-    const eventCacheKey = `top-holders-event-v1:${eventSlug}:${eventLimit}`
+    const eventCacheKey = `top-holders-event-v4:${eventSlug}:${eventLimit}`
     const cachedEvent = cache.get<TopHoldersResponse>(eventCacheKey)
     if (cachedEvent) {
       return res.status(200).json(createSuccessResponse(cachedEvent))
@@ -723,7 +696,7 @@ export default async function handler(
   const tokenIds = tokenIdsParam ? tokenIdsParam.split(',').map(s => s.trim()).filter(Boolean) : []
   const outcomes = outcomesParam ? outcomesParam.split(',').map(s => s.trim()).filter(Boolean) : []
 
-  const cacheKey = `top-holders-v6:${conditionId}:${tokenIds.join('+')}:${limitParam}`
+  const cacheKey = `top-holders-v8:${conditionId}:${tokenIds.join('+')}:${limitParam}`
   const cached = cache.get<TopHoldersResponse>(cacheKey)
   if (cached) {
     return res.status(200).json(createSuccessResponse(cached))

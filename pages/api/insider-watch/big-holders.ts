@@ -1,7 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from 'next'
 
 import { cache } from '@/cache'
-import { polymarketAPI, RateLimitError } from '@/polymarket-api'
+import { polymarketAPI, RateLimitError, fetchDataApiV2 } from '@/polymarket-api'
 import { createErrorResponse, createSuccessResponse } from '@/utils'
 import { BIG_HOLDER_DEFAULTS } from '@/constants'
 import { holderLabel } from '@/types'
@@ -90,7 +90,7 @@ interface BigHoldersResponse {
 const warming = new Set<string>()
 
 function cacheKey(scanTarget: number): string {
-  return `big-holders-v1:${scanTarget}`
+  return `big-holders-v2:${scanTarget}`
 }
 
 function toInt(value: unknown, fallback: number): number {
@@ -258,25 +258,14 @@ interface ValuedHolder {
 }
 
 async function fetchMarketHolders(market: ScanMarket): Promise<ValuedHolder[]> {
-  const url =
-    `https://data-api.polymarket.com/holders` +
-    `?market=${encodeURIComponent(market.conditionId)}` +
-    `&limit=${HOLDERS_PER_MARKET}` +
-    `&sortBy=amount&sortDirection=desc`
-
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 8_000)
   try {
-    const res = await fetch(url, {
-      headers: { Accept: 'application/json', 'User-Agent': 'PolymarketTracker/1.0' },
-      signal: controller.signal,
+    // Data API v2: filter by `condition`, rows arrive as per-token buckets
+    // already adapted to the v1 camelCase shape (proxyWallet, outcomeIndex, ...).
+    const page = await fetchDataApiV2('/v2/holders', {
+      condition: market.conditionId,
+      limit: HOLDERS_PER_MARKET,
     })
-    // 429 (incl. Cloudflare 1015) is NOT "no holders" — pause the scan.
-    if (res.status === 429) throw new RateLimitError(url)
-    if (!res.ok) return []
-
-    const payload = (await res.json().catch(() => null)) as unknown
-    if (!Array.isArray(payload)) return []
+    const payload: unknown[] = page.rows
 
     // Map CLOB token id → outcome index so bucketed responses resolve cleanly.
     const tokenIndex = new Map<string, number>()
@@ -320,8 +309,6 @@ async function fetchMarketHolders(market: ScanMarket): Promise<ValuedHolder[]> {
   } catch (err) {
     if (err instanceof RateLimitError) throw err
     return [] // network error / abort / timeout → honest empty for this market
-  } finally {
-    clearTimeout(timer)
   }
 }
 
@@ -456,7 +443,7 @@ export default async function handler(
       warming.add(key)
       try {
         let state = cache.get<ScanState>(key)
-        if (!state || isStaleComplete(state)) {
+        if (!state || isStaleComplete(state) || state.markets.length === 0) {
           const markets = await buildMarketPool(scanTarget)
           state = {
             scanTarget,
@@ -466,7 +453,8 @@ export default async function handler(
             startedAt: Date.now(),
             computedAt: new Date().toISOString(),
           }
-          cache.set(key, state, STATE_TTL)
+          // Don't cache an empty pool (upstream failure) as a finished scan.
+          if (markets.length > 0) cache.set(key, state, STATE_TTL)
         }
         if (state.cursor < state.markets.length) {
           await warmChunk(state, handlerStart + REQUEST_BUDGET_MS)

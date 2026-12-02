@@ -1,4 +1,12 @@
 import crypto from 'crypto'
+import dns from 'node:dns'
+import axios from 'axios'
+
+if (typeof window === 'undefined' && typeof dns.setDefaultResultOrder === 'function') {
+  try {
+    dns.setDefaultResultOrder('ipv4first')
+  } catch { /* ignore in restricted runtimes */ }
+}
 import {
   API_ENDPOINTS,
   RATE_LIMITS,
@@ -23,26 +31,50 @@ import {
   UserTrade,
 } from './types'
 
+export interface ClobMarketMetadata {
+  minTickSize: number
+  minOrderSize?: number
+  takerBaseFeeBps?: number
+  makerBaseFeeBps?: number
+  secondsDelay?: number
+  negRisk?: boolean
+  rewardsMaxSpread?: number
+  rewardsMinSize?: number
+}
+
 type RawLeaderboardRow = {
   rank?: string | number
-  proxyWallet: string
+  // v1 used proxyWallet; v2 uses user_id
+  proxyWallet?: string
+  proxy_wallet?: string
+  user_id?: string         // v2 primary wallet identifier
   userName?: string
+  user_name?: string       // v2 snake_case alias
   vol?: number
+  volume?: number          // v2 uses `volume` instead of `vol`
   pnl?: number
   profileImage?: string
+  profile_image?: string   // v2 snake_case alias
   xUsername?: string
+  x_username?: string      // v2 snake_case alias
   verifiedBadge?: boolean
-  // Fields the Data API /v1/leaderboard actually returns but were previously ignored:
+  verified_badge?: boolean
+  verified?: boolean       // v2 uses `verified`
+  // Fields the Data API leaderboard may return:
   traded?: number          // number of distinct markets traded
   markets_traded?: number  // alias for traded
   predictions?: number     // number of predictions placed
   lastTradeTimestamp?: number | string
+  last_trade_timestamp?: number | string
   joinTimestamp?: number | string
-  joinDate?: string        // ISO date when the wallet first traded
+  join_timestamp?: number | string
+  joinDate?: string
+  join_date?: string
   largestPosition?: number
+  largest_position?: number
 }
 
-type RawMarket = Partial<GammaMarket> & {
+type RawMarket = Omit<Partial<GammaMarket>, 'line' | 'secondsDelay' | 'feeRateBps'> & {
   market_slug?: string
   question?: string
   volume?: number
@@ -51,6 +83,22 @@ type RawMarket = Partial<GammaMarket> & {
   closingTime?: string
   createdAt?: string
   updatedAt?: string
+  groupItemTitle?: string
+  group_item_title?: string
+  sportsMarketType?: string
+  sports_market_type?: string
+  umaResolutionStatus?: string
+  uma_resolution_status?: string
+  line?: number | string
+  gameStartTime?: string
+  game_start_time?: string
+  secondsDelay?: number | string
+  seconds_delay?: number | string
+  feeRateBps?: number | string
+  fee_rate_bps?: number | string
+  takerBaseFee?: number | string
+  negRisk?: boolean
+  neg_risk?: boolean
 }
 
 type RawEvent = Partial<GammaEvent> & {
@@ -63,9 +111,10 @@ type RawEvent = Partial<GammaEvent> & {
 }
 
 type RawPosition = {
-  proxyWallet: string
+  // v1 camelCase fields
+  proxyWallet?: string
   asset?: string
-  conditionId: string
+  conditionId?: string
   size?: number
   avgPrice?: number
   initialValue?: number
@@ -81,9 +130,29 @@ type RawPosition = {
   eventSlug?: string
   outcome?: string
   endDate?: string
+  // v2 snake_case fields
+  proxy_wallet?: string
+  token_id?: string
+  condition_id?: string
+  current_size?: number
+  avg_price?: number
+  entry_cost_usdc?: number
+  total_cost_usdc?: number
+  totalCostUsdc?: number
+  current_value?: number
+  current_price?: number
+  realized_pnl?: number
+  realizedPnl?: number
+  total_pnl?: number
+  percent_pnl?: number
+  event_slug?: string
+  end_date?: string
+  outcome_index?: number
+  status?: string
 }
 
 type RawTrade = {
+  // v1 camelCase fields
   proxyWallet?: string
   side?: 'BUY' | 'SELL'
   asset?: string
@@ -109,28 +178,44 @@ type RawTrade = {
   profileImage?: string
   profileImageOptimized?: string
   outcomeIndex?: number
+  // v2 snake_case fields
+  proxy_wallet?: string
+  token_id?: string
+  condition_id?: string
+  event_slug?: string
+  transaction_hash?: string
+  profile_image?: string
+  profile_image_optimized?: string
+  outcome_index?: number
+  usdc_size?: number
 }
 
 type RawActivity = RawTrade & {
   type?: UserActivity['type']
   usdcSize?: number
-  transactionHash?: string
-  name?: string
 }
 
 type RawHolderBucket = {
   token?: string
+  token_id?: string        // v2 field name
   holders?: Array<{
-    proxyWallet: string
+    proxyWallet?: string
+    proxy_wallet?: string  // v2
     pseudonym?: string
     name?: string
     profileImage?: string
     profileImageOptimized?: string
+    profile_image?: string           // v2
+    profile_image_optimized?: string // v2
     displayUsernamePublic?: boolean
+    display_username_public?: boolean // v2
     outcomeIndex?: number
+    outcome_index?: number  // v2
     amount?: number
     asset?: string
+    token_id?: string       // v2
     bio?: string
+    verified?: boolean      // v2
   }>
 }
 
@@ -230,6 +315,145 @@ function buildUrl(base: string, path: string, params?: Record<string, string | n
   return url.toString()
 }
 
+// ============================================================================
+// DATA API v2 ADAPTER
+// ============================================================================
+// Polymarket retired Data API v1 (HTTP 410). v2 differs in four ways that all
+// silently produced empty panels when only the path was changed:
+//   1. Responses are wrapped: { data: [...] | {...}, pagination: { next_cursor } }
+//   2. Every field is snake_case (proxy_wallet, condition_id, token_id, ...)
+//   3. `offset` is REJECTED — pagination is cursor-only
+//   4. Filters/sorts were renamed (market → condition, VOL → VOLUME, ...)
+// Everything below funnels v2 back into the v1 shape the rest of the app
+// already understands, so normalizers and route code stay unchanged.
+
+export type V2Params = Record<string, string | number | boolean | undefined>
+export interface V2Page {
+  rows: Record<string, unknown>[]
+  nextCursor: string | null
+}
+
+function snakeToCamel(key: string): string {
+  return key.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase())
+}
+
+/** Recursively camelCase keys and add the v1 aliases callers still read. */
+function adaptV2Value(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(adaptV2Value)
+  if (!value || typeof value !== 'object') return value
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[snakeToCamel(k)] = adaptV2Value(v)
+  }
+  const alias = (from: string, to: string) => {
+    if (out[to] === undefined && out[from] !== undefined && out[from] !== null) out[to] = out[from]
+  }
+  alias('tokenId', 'asset')          // trades / positions / holders
+  alias('tokenId', 'token')          // holder buckets
+  alias('userId', 'proxyWallet')     // leaderboard
+  alias('volume', 'vol')             // leaderboard
+  alias('verified', 'verifiedBadge') // leaderboard
+  alias('rankPnl', 'rank')           // leaderboard ?user= lookup
+  alias('currentSize', 'size')       // positions
+  alias('currentPrice', 'curPrice')  // positions
+  alias('totalPnl', 'cashPnl')       // positions
+  alias('entryCostUsdc', 'initialValue') // positions
+  return out
+}
+
+// v2 /positions only accepts these sort keys (verified against the live API).
+const V2_POSITION_SORT: Record<string, string> = {
+  tokens: 'TOKENS',
+  value: 'CURRENT_VALUE',
+  current: 'CURRENT_VALUE',
+  cashpnl: 'TOTAL_PNL',
+  percentpnl: 'TOTAL_PNL',
+  totalpnl: 'TOTAL_PNL',
+  realizedpnl: 'REALIZED_PNL',
+  realized_pnl: 'REALIZED_PNL',
+  timestamp: 'TIMESTAMP',
+  price: 'PRICE',
+}
+
+/** Translate v1-style query params into what each v2 endpoint accepts. */
+function translateV2Params(path: string, params: V2Params): V2Params {
+  const out: V2Params = {}
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === '' || k === 'offset' || k === 'cursor') continue
+    out[k] = v
+  }
+
+  // v2 filters by condition id with `condition`; `market` is rejected outright.
+  const condition = out.condition ?? out.market ?? out.conditionId
+  delete out.market
+  delete out.conditionId
+  if (condition !== undefined) out.condition = condition
+
+  if (path.endsWith('/positions') && out.sortBy !== undefined) {
+    const mapped = V2_POSITION_SORT[String(out.sortBy).toLowerCase()]
+    if (mapped) out.sortBy = mapped
+    else delete out.sortBy
+  }
+  // v2 /activity supports only TIMESTAMP DESC (its default); /holders sorts by amount.
+  if (path.endsWith('/activity') || path.endsWith('/holders')) {
+    delete out.sortBy
+    delete out.sortDirection
+  }
+  if (path.endsWith('/leaderboard') && out.orderBy !== undefined) {
+    const o = String(out.orderBy).toUpperCase()
+    out.orderBy = o === 'VOL' ? 'VOLUME' : o
+  }
+  return out
+}
+
+function parseV2Page(payload: unknown): V2Page {
+  if (Array.isArray(payload)) {
+    return { rows: payload.map(adaptV2Value) as Record<string, unknown>[], nextCursor: null }
+  }
+  if (!payload || typeof payload !== 'object') return { rows: [], nextCursor: null }
+  const p = payload as { data?: unknown; pagination?: { next_cursor?: unknown; has_more?: unknown } }
+  const rows = Array.isArray(p.data) ? p.data : p.data && typeof p.data === 'object' ? [p.data] : []
+  const next = p.pagination?.next_cursor
+  const nextCursor = typeof next === 'string' && next && p.pagination?.has_more !== false ? next : null
+  return { rows: rows.map(adaptV2Value) as Record<string, unknown>[], nextCursor }
+}
+
+function v2Key(path: string, params: V2Params): string {
+  const entries = Object.entries(translateV2Params(path, params)).sort(([a], [b]) => a.localeCompare(b))
+  return `${path}?${entries.map(([k, v]) => `${k}=${v}`).join('&')}`
+}
+
+/**
+ * Single-page Data API v2 fetch for route-local callers. Throws RateLimitError
+ * on 429 (so incremental scans can pause) and Error on any other failure.
+ * Rows come back adapted to the v1 camelCase shape.
+ */
+export async function fetchDataApiV2(
+  path: string,
+  params: V2Params = {},
+  opts: { timeoutMs?: number; cursor?: string } = {},
+): Promise<V2Page> {
+  const query = translateV2Params(path, params)
+  if (opts.cursor) query.cursor = opts.cursor
+  const url = buildUrl(API_ENDPOINTS.DATA_API, path, query)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 8_000)
+  try {
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json', 'User-Agent': 'PolymarketTracker/1.0' },
+      signal: controller.signal,
+    })
+    if (res.status === 429) throw new RateLimitError(url, parseRetryAfter(res.headers.get('retry-after')))
+    if (!res.ok) {
+      const body = await res.text().catch(() => '')
+      throw new Error(`Request failed (${res.status}) for ${url}${body ? `: ${body.slice(0, 200)}` : ''}`)
+    }
+    return parseV2Page(await res.json())
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 function normalizeLeaderboardTimePeriod(
   value?: '1d' | '7d' | '30d' | '90d' | 'all' | 'DAY' | 'WEEK' | 'MONTH' | 'ALL' | string
 ): 'DAY' | 'WEEK' | 'MONTH' | 'ALL' {
@@ -252,15 +476,24 @@ function normalizeLeaderboardTimePeriod(
 }
 
 function normalizeLeaderboardRow(row: RawLeaderboardRow): LeaderboardUser {
+  // v2 returns `user_id` as the wallet identifier; fall back to v1 field names
+  const wallet = row.user_id || row.proxyWallet || row.proxy_wallet || ''
+  const userName = row.userName || row.user_name
+  const profileImage = row.profileImage || row.profile_image
+  const xUsername = row.xUsername || row.x_username
+  const verifiedBadge = row.verifiedBadge ?? row.verified_badge ?? row.verified
+
   // Extract predictions count from whichever field the API provides
   const predictionsCount = toNumber(row.traded) || toNumber(row.markets_traded) || toNumber(row.predictions) || 0
 
-  // Compute joinedAt from joinTimestamp or joinDate
+  // Compute joinedAt from joinTimestamp / join_timestamp or joinDate / join_date
   let joinedAt = 0
-  if (row.joinTimestamp) {
-    joinedAt = toMsTimestamp(row.joinTimestamp)
-  } else if (row.joinDate && typeof row.joinDate === 'string') {
-    const parsed = new Date(row.joinDate).getTime()
+  const joinTs = row.joinTimestamp || row.join_timestamp
+  const joinDt = row.joinDate || row.join_date
+  if (joinTs) {
+    joinedAt = toMsTimestamp(joinTs)
+  } else if (joinDt && typeof joinDt === 'string') {
+    const parsed = new Date(joinDt).getTime()
     if (Number.isFinite(parsed) && parsed > 0) joinedAt = parsed
   }
   const joinedDaysAgo = joinedAt > 0
@@ -268,17 +501,17 @@ function normalizeLeaderboardRow(row: RawLeaderboardRow): LeaderboardUser {
     : 0
 
   return {
-    proxyWallet: row.proxyWallet,
-    userUsername: row.userName,
-    userDisplayName: row.userName,
-    profileImage: row.profileImage,
-    xUsername: row.xUsername,
-    verifiedBadge: row.verifiedBadge,
+    proxyWallet: wallet,
+    userUsername: userName,
+    userDisplayName: userName,
+    profileImage,
+    xUsername,
+    verifiedBadge,
     rank: toNumber(row.rank),
     pnl: toNumber(row.pnl),
-    volume: toNumber(row.vol),
+    volume: toNumber(row.volume ?? row.vol),
     predictionsCount,
-    largestTrade: toNumber(row.largestPosition),
+    largestTrade: toNumber(row.largestPosition ?? row.largest_position),
     joinedAt,
     joinedDaysAgo,
   }
@@ -289,10 +522,10 @@ function normalizeTrade(row: RawTrade): UserTrade {
   const price = toNumber(row.price)
 
   return {
-    proxyWallet: row.proxyWallet || '',
+    proxyWallet: row.proxyWallet || row.proxy_wallet || '',
     userUsername: row.pseudonym,
-    conditionId: row.conditionId || '',
-    marketId: row.conditionId || '',
+    conditionId: row.conditionId || row.condition_id || '',
+    marketId: row.conditionId || row.condition_id || '',
     marketTitle: row.title || row.slug || 'Unknown market',
     outcome: row.outcome || 'Unknown',
     side: row.side || 'BUY',
@@ -300,9 +533,9 @@ function normalizeTrade(row: RawTrade): UserTrade {
     pricePerShare: price,
     totalCost: size * price,
     timestamp: toMsTimestamp(row.timestamp),
-    hashId: row.transactionHash || '',
-    asset: row.asset || '',
-    outcomeIndex: row.outcomeIndex,
+    hashId: row.transactionHash || row.transaction_hash || '',
+    asset: row.asset || row.token_id || '',
+    outcomeIndex: row.outcomeIndex ?? row.outcome_index,
     // Carry the chosen name too. Picking only one of the two labels here is what
     // made the same wallet appear under two names in different panels.
     traderName: row.name || undefined,
@@ -310,41 +543,47 @@ function normalizeTrade(row: RawTrade): UserTrade {
 }
 
 function normalizePosition(row: RawPosition): UserPosition {
+  const wallet = row.proxyWallet || row.proxy_wallet || ''
+  const conditionId = row.conditionId || row.condition_id || ''
+
   return {
-    proxyWallet: row.proxyWallet,
+    proxyWallet: wallet,
     userUsername: undefined,
     userDisplayName: undefined,
-    conditionId: row.conditionId,
-    marketId: row.conditionId,
+    conditionId,
+    marketId: conditionId,
     marketTitle: row.title || row.slug || 'Unknown market',
     outcome: row.outcome || 'Unknown',
-    size: toNumber(row.size),
-    avgPrice: toNumber(row.avgPrice),
-    price: toNumber(row.curPrice ?? row.avgPrice),
-    cashPnl: toNumber(row.cashPnl),
-    percentPnl: toNumber(row.percentPnl),
-    initialValue: toNumber(row.initialValue),
-    currentValue: toNumber(row.currentValue),
+    size: toNumber(row.current_size ?? row.size),
+    avgPrice: toNumber(row.avg_price ?? row.avgPrice),
+    price: toNumber(row.current_price ?? row.curPrice ?? row.avg_price ?? row.avgPrice),
+    cashPnl: toNumber(row.total_pnl ?? row.cashPnl),
+    percentPnl: toNumber(row.percent_pnl ?? row.percentPnl),
+    initialValue: toNumber(row.entry_cost_usdc ?? row.initialValue),
+    currentValue: toNumber(row.current_value ?? row.currentValue),
     redeemable: Boolean(row.redeemable),
     mergeable: Boolean(row.mergeable),
-    resolveTime: row.endDate || '',
-    asset: row.asset || '',
+    resolveTime: row.end_date || row.endDate || '',
+    asset: row.asset || row.token_id || '',
+    status: row.status,
+    realizedPnl: row.realized_pnl !== undefined ? toNumber(row.realized_pnl) : undefined,
+    totalCostUsdc: row.total_cost_usdc !== undefined ? toNumber(row.total_cost_usdc) : undefined,
   }
 }
 
 function normalizeActivity(row: RawActivity): UserActivity {
   return {
-    proxyWallet: row.proxyWallet || '',
+    proxyWallet: row.proxyWallet || row.proxy_wallet || '',
     userUsername: row.pseudonym,
     timestamp: toMsTimestamp(row.timestamp),
     type: row.type || 'TRADE',
-    conditionId: row.conditionId || '',
+    conditionId: row.conditionId || row.condition_id || '',
     marketTitle: row.title || row.slug || 'Unknown market',
     outcome: row.outcome || 'Unknown',
     side: row.side,
     tokensChanged: toNumber(row.size),
-    cashChanged: toNumber(row.usdcSize ?? row.price),
-    hashId: row.transactionHash || '',
+    cashChanged: toNumber(row.usdc_size ?? row.usdcSize ?? row.price),
+    hashId: row.transactionHash || row.transaction_hash || '',
   }
 }
 
@@ -397,6 +636,20 @@ function normalizeMarket(raw: RawMarket): GammaMarket {
     conditionId: raw.conditionId || raw.id || '',
     tags,
     events,
+    groupItemTitle: raw.groupItemTitle || raw.group_item_title || undefined,
+    sportsMarketType: raw.sportsMarketType || raw.sports_market_type || undefined,
+    umaResolutionStatus: raw.umaResolutionStatus || raw.uma_resolution_status || undefined,
+    line: raw.line != null && raw.line !== '' && Number.isFinite(Number(raw.line)) ? Number(raw.line) : undefined,
+    gameStartTime: raw.gameStartTime || raw.game_start_time || undefined,
+    secondsDelay:
+      raw.secondsDelay != null || raw.seconds_delay != null
+        ? toNumber(raw.secondsDelay ?? raw.seconds_delay, 0)
+        : undefined,
+    feeRateBps:
+      raw.feeRateBps != null || raw.fee_rate_bps != null || raw.takerBaseFee != null
+        ? toNumber(raw.feeRateBps ?? raw.fee_rate_bps ?? raw.takerBaseFee, 0)
+        : undefined,
+    negRisk: raw.negRisk ?? raw.neg_risk ?? undefined,
   }
 }
 
@@ -425,6 +678,12 @@ function normalizeEvent(raw: RawEvent): GammaEvent {
     endDate: raw.endDate || raw.eventDate || '',
     tags,
     groupedMarkets,
+    live: typeof raw.live === 'boolean' ? raw.live : undefined,
+    ended: typeof raw.ended === 'boolean' ? raw.ended : undefined,
+    score: typeof raw.score === 'string' ? raw.score : null,
+    period: typeof raw.period === 'string' ? raw.period : null,
+    elapsed: typeof raw.elapsed === 'string' ? raw.elapsed : null,
+    gameId: typeof raw.gameId === 'number' && Number.isFinite(raw.gameId) ? raw.gameId : null,
   }
 }
 
@@ -474,7 +733,7 @@ export class PolymarketAPI {
   private lastUserPnlAt = 0
   private userPnlCooldownUntil = 0
 
-  private async requestJson<T>(url: string, init?: RequestInit, retries = 3): Promise<T> {
+  private async requestJson<T>(url: string, init?: RequestInit, retries = 4): Promise<T> {
     let lastError: Error | null = null
     for (let i = 0; i < retries; i++) {
       const controller = new AbortController()
@@ -514,6 +773,14 @@ export class PolymarketAPI {
           lastError = new Error(`Request timed out after 8s for ${url}`)
         } else {
           lastError = err instanceof Error ? err : new Error(String(err))
+        }
+        // Windows Node undici sometimes drops keep-alive sockets with ECONNRESET;
+        // fallback cleanly to axios on the retry attempt.
+        if (typeof window === 'undefined' && (!init?.method || init.method === 'GET')) {
+          try {
+            const axResp = await axios.get<T>(url, { timeout: 6_000, headers: { Accept: 'application/json' } })
+            return axResp.data
+          } catch { /* continue retry backoff */ }
         }
       }
       if (fatalClientError) break
@@ -670,18 +937,31 @@ export class PolymarketAPI {
     }
   }
 
+  private readonly lastGoodEvents = new Map<string, GammaEvent>()
+
   /**
    * Look up an event by its slug.
-   * Returns null if the slug is not found — callers must handle null.
+   * Caches valid events for 60s and falls back to the last known copy if Gamma
+   * hits a transient ECONNRESET so live polling never drops into a spurious 404.
    *
    * NOTE: The Gamma API does NOT support /events/{slug} path lookups (returns 422).
    * The ONLY supported lookup is GET /events?slug=<slug>.
    */
   async getEvent(idOrSlug: string): Promise<GammaEvent | null> {
+    const cacheKey = `gamma-event:${idOrSlug}`
+    const cached = cache.get<GammaEvent>(cacheKey)
+    if (cached) return cached
+
     const bySlug = await this.getEvents({ slug: idOrSlug, limit: 1 })
-    if (bySlug.events[0]) return bySlug.events[0]
-    // Not found — return null (never a fabricated stand-in event).
-    return null
+    if (bySlug.events[0]) {
+      const ev = bySlug.events[0]
+      // Keep live event scores fresh (~3s) while closed/static events cache 60s
+      const ttlMs = ev.live && !ev.ended ? 3_000 : 60_000
+      cache.set(cacheKey, ev, ttlMs)
+      this.lastGoodEvents.set(idOrSlug, ev)
+      return ev
+    }
+    return this.lastGoodEvents.get(idOrSlug) ?? null
   }
 
   async search(query: string, limit = 10): Promise<unknown> {
@@ -693,6 +973,66 @@ export class PolymarketAPI {
       // Honest failure: no fabricated search hits.
       return { events: [], markets: [] }
     }
+  }
+
+  // --------------------------------------------------------------------------
+  // Data API v2 transport: one page per request, offset emulated via cursors.
+  // --------------------------------------------------------------------------
+  private readonly v2Chain = new Map<string, { at: number; promise: Promise<V2Page> }>()
+  private readonly V2_CHAIN_TTL_MS = 60_000
+
+  private async requestV2Page(path: string, params: V2Params, cursor?: string): Promise<V2Page> {
+    await this.dataLimiter.wait()
+    const query = translateV2Params(path, params)
+    if (cursor) query.cursor = cursor
+    const payload = await this.requestJson<unknown>(buildUrl(API_ENDPOINTS.DATA_API, path, query))
+    return parseV2Page(payload)
+  }
+
+  /**
+   * Page `pageIndex` of a cursor walk. Memoized per (query, page) so concurrent
+   * callers asking for offsets 0, 50, 100, ... share ONE sequential walk instead
+   * of each re-walking from the start.
+   */
+  private chainedV2Page(path: string, params: V2Params, pageIndex: number): Promise<V2Page> {
+    const key = `${v2Key(path, params)}#${pageIndex}`
+    const now = Date.now()
+    const hit = this.v2Chain.get(key)
+    if (hit && now - hit.at < this.V2_CHAIN_TTL_MS) return hit.promise
+
+    const promise = (async (): Promise<V2Page> => {
+      if (pageIndex === 0) return this.requestV2Page(path, params)
+      const prev = await this.chainedV2Page(path, params, pageIndex - 1)
+      if (!prev.nextCursor) return { rows: [], nextCursor: null }
+      return this.requestV2Page(path, params, prev.nextCursor)
+    })()
+
+    this.v2Chain.set(key, { at: now, promise })
+    promise.catch(() => this.v2Chain.delete(key))
+    if (this.v2Chain.size > 2000) {
+      for (const [k, v] of this.v2Chain) if (now - v.at >= this.V2_CHAIN_TTL_MS) this.v2Chain.delete(k)
+    }
+    return promise
+  }
+
+  /** v1-style offset/limit read on top of v2 cursor pagination. */
+  private async readV2(path: string, params: V2Params, offset = 0, limit?: number): Promise<Record<string, unknown>[]> {
+    const off = Math.max(0, Math.floor(offset || 0))
+    if (off === 0) {
+      return (await this.requestV2Page(path, { ...params, limit })).rows
+    }
+    const size = Math.max(1, limit ?? 100)
+    const p: V2Params = { ...params, limit: size }
+    const first = Math.floor(off / size)
+    const last = Math.floor((off + size - 1) / size)
+    const rows: Record<string, unknown>[] = []
+    for (let i = first; i <= last; i++) {
+      const page = await this.chainedV2Page(path, p, i)
+      rows.push(...page.rows)
+      if (!page.nextCursor) break
+    }
+    const start = off - first * size
+    return rows.slice(start, start + size)
   }
 
   async getPositions(params: {
@@ -713,25 +1053,61 @@ export class PolymarketAPI {
     if (cached) return cached
 
     try {
-      await this.dataLimiter.wait()
-
-      const url = buildUrl(API_ENDPOINTS.DATA_API, '/positions', {
+      const rows = await this.readV2('/v2/positions', {
         user: params.user,
-        limit: params.limit,
-        offset: params.offset,
-        conditionId: params.conditionId,
-        market: params.market,
+        condition: params.conditionId || params.market,
         sortBy: params.sortBy,
         sortDirection: params.sortDirection,
-      })
-
-      const payload = await this.requestJson<unknown>(url)
-      const result = normalizeArray<RawPosition>(payload).map(normalizePosition)
+      }, params.offset, params.limit)
+      const result = rows.map((r) => normalizePosition(r as unknown as RawPosition))
       cache.set(cacheKey, result, CACHE_TTL.POSITIONS ?? 2 * 60 * 1000)
       return result
     } catch (err) {
       // Honest failure: return no positions rather than fabricated ones.
       console.warn('[Polymarket API] getPositions failed:', err)
+      return []
+    }
+  }
+
+  /**
+   * Fetch closed/settled positions from Data API v2 (`status=CLOSED`, sorted newest first).
+   * Walks up to `maxPages` (500 rows/page) via cursor pagination so active wallets
+   * with >500 closed markets include deeper historical wins and losses.
+   */
+  async getClosedPositions(params: {
+    user: string
+    limit?: number
+    maxPages?: number
+  }): Promise<UserPosition[]> {
+    if (!isValidWallet(params.user)) {
+      throw new Error('Invalid wallet address')
+    }
+    const perPage = Math.min(Math.max(params.limit ?? 500, 1), 500)
+    const maxPages = Math.min(Math.max(params.maxPages ?? 3, 1), 6)
+    const cacheKey = `closed-positions-v2:${params.user.toLowerCase()}:${perPage}:${maxPages}`
+    const cached = cache.get<UserPosition[]>(cacheKey)
+    if (cached) return cached
+
+    try {
+      const allRows: Record<string, unknown>[] = []
+      let cursor: string | undefined
+      for (let i = 0; i < maxPages; i++) {
+        const page = await this.requestV2Page('/v2/positions', {
+          user: params.user,
+          status: 'CLOSED',
+          sortBy: 'TIMESTAMP',
+          sortDirection: 'DESC',
+          limit: perPage,
+        }, cursor)
+        allRows.push(...page.rows)
+        if (!page.nextCursor || page.rows.length < perPage) break
+        cursor = page.nextCursor
+      }
+      const result = allRows.map((r) => normalizePosition(r as unknown as RawPosition))
+      cache.set(cacheKey, result, 5 * 60 * 1000)
+      return result
+    } catch (err) {
+      console.warn('[Polymarket API] getClosedPositions failed:', err)
       return []
     }
   }
@@ -760,22 +1136,16 @@ export class PolymarketAPI {
     if (cached) return cached
 
     try {
-      await this.dataLimiter.wait()
-
-      const url = buildUrl(API_ENDPOINTS.DATA_API, '/trades', {
+      const rows = await this.readV2('/v2/trades', {
         user: params.user,
-        limit: params.limit,
-        offset: params.offset,
-        market: params.market || params.conditionId,
+        condition: params.market || params.conditionId,
         side: params.side,
         sortBy: params.sortBy,
         sortDirection: params.sortDirection,
         start: params.start,
         end: params.end,
-      })
-
-      const payload = await this.requestJson<unknown>(url)
-      const result = normalizeArray<RawTrade>(payload).map(normalizeTrade)
+      }, params.offset, params.limit)
+      const result = rows.map((r) => normalizeTrade(r as unknown as RawTrade))
       cache.set(cacheKey, result, CACHE_TTL.TRADER_ACTIVITY ?? 3 * 60 * 1000)
       return result
     } catch (err) {
@@ -802,55 +1172,69 @@ export class PolymarketAPI {
     if (!isValidWallet(params.user)) {
       throw new Error('Invalid wallet address')
     }
+    // v2 /activity is newest-first only. An oldest-first request cannot be
+    // honoured, so return nothing rather than mislabelled rows. For a wallet's
+    // first-activity / join date use getUserStats().joinedAt instead.
+    if (params.sortDirection === 'asc') return []
 
-    const cacheKey = `activity:${params.user}:${params.limit ?? 'all'}:${params.offset ?? 0}:${params.type ?? ''}:${params.conditionId ?? ''}:${params.market ?? ''}:${params.startTime ?? ''}:${params.endTime ?? ''}:${params.sortBy ?? ''}:${params.sortDirection ?? ''}:${params.side ?? ''}`
+    const cacheKey = `activity:${params.user}:${params.limit ?? 'all'}:${params.offset ?? 0}:${params.type ?? ''}:${params.conditionId ?? ''}:${params.market ?? ''}:${params.startTime ?? ''}:${params.endTime ?? ''}:${params.side ?? ''}`
     const cached = cache.get<UserActivity[]>(cacheKey)
     if (cached) return cached
 
     try {
-      await this.dataLimiter.wait()
-
-      const url = buildUrl(API_ENDPOINTS.DATA_API, '/activity', {
+      const rows = await this.readV2('/v2/activity', {
         user: params.user,
-        limit: params.limit,
-        offset: params.offset,
         type: params.type,
-        conditionId: params.conditionId,
-        market: params.market,
+        condition: params.conditionId || params.market,
         start: params.startTime,
         end: params.endTime,
-        sortBy: params.sortBy,
-        sortDirection: params.sortDirection,
         side: params.side,
-      })
-
-      const payload = await this.requestJson<unknown>(url)
-      const result = normalizeArray<RawActivity>(payload).map(normalizeActivity)
+      }, params.offset, params.limit)
+      const result = rows.map((r) => normalizeActivity(r as unknown as RawActivity))
       cache.set(cacheKey, result, CACHE_TTL.TRADER_ACTIVITY ?? 3 * 60 * 1000)
       return result
-    } catch {
+    } catch (err) {
+      console.warn('[Polymarket API] getActivity failed:', err)
       return []
     }
   }
 
+  /**
+   * Wallet stats from v2 /user-stats (replaces the retired /traded endpoint and
+   * gives a real join date). Returns null when the upstream has no data.
+   */
+  async getUserStats(user: string): Promise<{ trades: number; joinedAt: number; biggestWin: number } | null> {
+    if (!isValidWallet(user)) {
+      throw new Error('Invalid wallet address')
+    }
+    const cacheKey = `userStats:${user.toLowerCase()}`
+    const cached = cache.get<{ trades: number; joinedAt: number; biggestWin: number } | null>(cacheKey)
+    if (cached) return cached
+
+    try {
+      const page = await this.requestV2Page('/v2/user-stats', { user })
+      const row = page.rows[0]
+      if (!row) return null
+      const result = {
+        trades: toNumber(row.trades),
+        joinedAt: toMsTimestamp(row.joinDate),
+        biggestWin: toNumber(row.biggestWin),
+      }
+      cache.set(cacheKey, result, 10 * 60 * 1000)
+      return result
+    } catch (err) {
+      console.warn('[Polymarket API] getUserStats failed:', err)
+      return null
+    }
+  }
+
+  /** Number of predictions for a wallet (v2 /user-stats `trades`). 0 = unknown. */
   async getTradedCount(user: string): Promise<number> {
     if (!isValidWallet(user)) {
       throw new Error('Invalid wallet address')
     }
-    const cacheKey = `tradedCount:${user}`
-    const cached = cache.get<number>(cacheKey)
-    if (cached !== null && cached !== undefined) return cached
-
-    try {
-      await this.dataLimiter.wait()
-      const url = buildUrl(API_ENDPOINTS.DATA_API, '/traded', { user })
-      const payload = await this.requestJson<{ traded?: number }>(url)
-      const result = toNumber(payload?.traded)
-      cache.set(cacheKey, result, CACHE_TTL.TRADER_ACTIVITY ?? 3 * 60 * 1000)
-      return result
-    } catch {
-      return 0
-    }
+    const stats = await this.getUserStats(user)
+    return stats?.trades ?? 0
   }
 
   async getLeaderboard(params?: {
@@ -863,26 +1247,21 @@ export class PolymarketAPI {
     userName?: string
   }): Promise<LeaderboardUser[]> {
     try {
-      await this.dataLimiter.wait()
-
       const timePeriod = normalizeLeaderboardTimePeriod(params?.timePeriod)
       const orderBy = params?.orderBy ? String(params.orderBy).toUpperCase() : 'PNL'
       const limit = Math.min(Math.max(params?.limit ?? 25, 1), 50)
       const offset = Math.min(Math.max(params?.offset ?? 0, 0), 1000)
 
-      const url = buildUrl(API_ENDPOINTS.DATA_API, '/v1/leaderboard', {
-        limit,
-        offset,
+      const rows = await this.readV2('/v2/leaderboard', {
         timePeriod,
         orderBy,
         category: params?.category,
         user: params?.user,
         userName: params?.userName,
-      })
-
-      const payload = await this.requestJson<unknown>(url)
-      const rows = normalizeArray<RawLeaderboardRow>(payload).map(normalizeLeaderboardRow)
+      }, offset, limit)
       return rows
+        .map((r) => normalizeLeaderboardRow(r as unknown as RawLeaderboardRow))
+        .filter((u) => Boolean(u.proxyWallet))
     } catch (err) {
       // Honest failure: return no rows rather than fabricated leaderboard users.
       console.warn('[Polymarket API] getLeaderboard failed:', err)
@@ -903,22 +1282,13 @@ export class PolymarketAPI {
     }
 
     try {
-      await this.dataLimiter.wait()
+      const buckets = (await this.readV2('/v2/holders', {
+        condition: params.conditionId || params.marketId,
+      }, params.offset, params.limit)) as unknown as RawHolderBucket[]
 
-      const url = buildUrl(API_ENDPOINTS.DATA_API, '/holders', {
-        market: params.marketId,
-        conditionId: params.conditionId,
-        limit: params.limit,
-        offset: params.offset,
-        sortBy: params.sortBy,
-        sortDirection: params.sortDirection,
-      })
-
-      const payload = await this.requestJson<unknown>(url)
-      const buckets = normalizeArray<RawHolderBucket>(payload)
-      const holders = buckets.flatMap((bucket) =>
+      return buckets.flatMap((bucket) =>
         (bucket.holders || []).map((holder) => ({
-          proxyWallet: holder.proxyWallet,
+          proxyWallet: holder.proxyWallet || '',
           userUsername: holder.pseudonym || holder.name,
           userDisplayName: holder.name || holder.pseudonym,
           profileImage: holder.profileImageOptimized || holder.profileImage,
@@ -929,10 +1299,9 @@ export class PolymarketAPI {
           cashPnl: 0,
           percentPnl: 0,
         }))
-      )
-
-      return holders
-    } catch {
+      ).filter((h) => Boolean(h.proxyWallet))
+    } catch (err) {
+      console.warn('[Polymarket API] getMarketHolders failed:', err)
       return []
     }
   }
@@ -955,12 +1324,30 @@ export class PolymarketAPI {
     }
   }
 
-  async getClobMarket(conditionId: string): Promise<{ minTickSize: number } | null> {
+  async getClobMarket(conditionId: string): Promise<ClobMarketMetadata | null> {
     try {
       await this.clobLimiter.wait()
       const url = buildUrl(API_ENDPOINTS.CLOB_API, `/markets/${conditionId}`)
       const payload = await this.requestClobJson<Record<string, unknown>>(url)
-      return { minTickSize: toNumber(payload.minimum_tick_size, 0.001) }
+      const rewards =
+        payload.rewards && typeof payload.rewards === 'object'
+          ? (payload.rewards as Record<string, unknown>)
+          : null
+      const optNum = (v: unknown): number | undefined => {
+        if (v == null || v === '') return undefined
+        const n = Number(v)
+        return Number.isFinite(n) ? n : undefined
+      }
+      return {
+        minTickSize: toNumber(payload.minimum_tick_size, 0.001),
+        minOrderSize: optNum(payload.minimum_order_size),
+        takerBaseFeeBps: optNum(payload.taker_base_fee),
+        makerBaseFeeBps: optNum(payload.maker_base_fee),
+        secondsDelay: optNum(payload.seconds_delay),
+        negRisk: typeof payload.neg_risk === 'boolean' ? payload.neg_risk : undefined,
+        rewardsMaxSpread: optNum(rewards?.max_spread),
+        rewardsMinSize: optNum(rewards?.min_size),
+      }
     } catch {
       return null // fall back to 0.001 default
     }
@@ -994,7 +1381,10 @@ export class PolymarketAPI {
     } catch (err) {
       // Honest failure: an empty book (no fabricated bids/asks). Consumers already
       // treat an empty book as "no liquidity / no data", so nothing invents depth.
-      console.warn('[Polymarket API] getOrderBook failed:', err)
+      const msg = err instanceof Error ? err.message : String(err)
+      if (!msg.includes('(404)')) {
+        console.warn('[Polymarket API] getOrderBook failed:', msg)
+      }
       return { tokenId, bids: [], asks: [], timestamp: Date.now() }
     }
   }
@@ -1136,21 +1526,36 @@ export class PolymarketAPI {
 
     try {
       await this.userPnlThrottle()
-      const url = buildUrl(API_ENDPOINTS.USER_PNL_API, '/user-pnl', {
-        user_address: params.user,
-        interval,
+      // user-pnl-api.polymarket.com was retired; the series now lives on Data API v2.
+      const url = buildUrl(API_ENDPOINTS.DATA_API, '/v2/user-pnl', {
+        user: params.user,
+        interval: interval === 'max' ? 'all' : interval,
         fidelity,
       })
       // Fail fast on 429 (retries=1): the 15s host cooldown in the catch below
       // is this host's backoff, so a single 1015 pauses the whole host at once
       // instead of burning per-request retries during a sustained rate limit.
       const payload = await this.requestJson<unknown>(url, undefined, 1)
-      // Response shape: [{ t: unixSeconds, p: cumulativePnlUsd }, ...]
-      const points = normalizeArray<Record<string, unknown>>(payload)
-        .map((item) => ({
-          t: toMsTimestamp(item.t ?? item.timestamp),
-          p: toNumber(item.p ?? item.pnl),
-        }))
+      // v2 shape: { data: { points: [{ timestamp, economic_pnl, realized_pnl, unrealized_pnl, ... }] } }
+      // v1 shape (kept for compat): [{ t, p }]
+      const v2Points = (payload as { data?: { points?: unknown } } | null)?.data?.points
+      const rawPoints = Array.isArray(v2Points)
+        ? (v2Points as Record<string, unknown>[])
+        : normalizeArray<Record<string, unknown>>(payload)
+      const points = rawPoints
+        .map((item) => {
+          // economic_pnl = realized + unrealized + rewards/rebates: the total P&L
+          // curve shown on the profile (what v1's `p` represented).
+          const total =
+            item.economic_pnl ?? item.p ?? item.pnl ??
+            (item.realized_pnl !== undefined || item.unrealized_pnl !== undefined
+              ? toNumber(item.realized_pnl) + toNumber(item.unrealized_pnl)
+              : undefined)
+          return {
+            t: toMsTimestamp(item.timestamp ?? item.t),
+            p: toNumber(total),
+          }
+        })
         .filter((pt) => pt.t > 0)
         .sort((a, b) => a.t - b.t)
       cache.set(cacheKey, points, CACHE_TTL.MARKET_DATA ?? 5 * 60 * 1000)

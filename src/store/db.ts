@@ -90,6 +90,16 @@ export interface FillRow {
   fee: number
 }
 
+/** One raw incoming WebSocket / exogenous feed frame persisted for deterministic replay. */
+export interface RawFrameRow {
+  seq: number
+  arrivalTs: number
+  venueTs: number | null
+  kind: string
+  scopeId: string
+  payload: unknown
+}
+
 export interface PositionRow {
   tokenId: string
   netSize: number
@@ -226,6 +236,18 @@ CREATE TABLE IF NOT EXISTS journal (
   payload TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_journal_ts ON journal(ts DESC);
+
+-- Event-sourced raw CLOB & live feed frames for deterministic ReplayClock backtests.
+CREATE TABLE IF NOT EXISTS raw_frames (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  arrival_ts INTEGER NOT NULL,
+  venue_ts   INTEGER,
+  kind       TEXT    NOT NULL,
+  scope_id   TEXT    NOT NULL,
+  payload    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_raw_frames_scope_ts ON raw_frames(scope_id, arrival_ts ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_raw_frames_ts ON raw_frames(arrival_ts DESC);
 `
 
 // ---------------------------------------------------------------------------
@@ -239,6 +261,7 @@ const DB_PATH = process.env.SIGNAL_DB_PATH || path.join(DB_DIR, 'signals.db')
 const SNAPSHOT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 const TRADE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 const JOURNAL_RETENTION_MS = 3 * 24 * 60 * 60 * 1000
+const RAW_FRAME_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 
 let db: DatabaseSync | null = null
 let initFailed = false
@@ -438,6 +461,130 @@ export function journal(channel: string, payload: unknown): void {
   const s = stmt(`INSERT INTO journal (ts, channel, payload) VALUES (?,?,?)`)
   if (!s) return
   try { s.run(Date.now(), channel, JSON.stringify(payload)) } catch { /* journal is best-effort */ }
+}
+
+export function recordRawFrame(frame: {
+  arrivalTs: number
+  venueTs?: number | null
+  kind: string
+  scopeId: string
+  payload: unknown
+}): boolean {
+  const s = stmt(
+    `INSERT INTO raw_frames (arrival_ts, venue_ts, kind, scope_id, payload) VALUES (?,?,?,?,?)`
+  )
+  if (!s) return false
+  try {
+    s.run(
+      Math.round(frame.arrivalTs),
+      frame.venueTs != null && Number.isFinite(frame.venueTs) ? Math.round(frame.venueTs) : null,
+      frame.kind,
+      frame.scopeId,
+      JSON.stringify(frame.payload)
+    )
+    return true
+  } catch (err) {
+    console.error('[store] recordRawFrame failed:', err)
+    return false
+  }
+}
+
+export function recordRawFramesBatch(
+  frames: Array<{
+    arrivalTs: number
+    venueTs?: number | null
+    kind: string
+    scopeId: string
+    payload: unknown
+  }>
+): number {
+  if (frames.length === 0) return 0
+  const handle = getDb()
+  const s = stmt(
+    `INSERT INTO raw_frames (arrival_ts, venue_ts, kind, scope_id, payload) VALUES (?,?,?,?,?)`
+  )
+  if (!handle || !s) return 0
+  let inserted = 0
+  try {
+    handle.exec('BEGIN IMMEDIATE')
+    for (const f of frames) {
+      s.run(
+        Math.round(f.arrivalTs),
+        f.venueTs != null && Number.isFinite(f.venueTs) ? Math.round(f.venueTs) : null,
+        f.kind,
+        f.scopeId,
+        JSON.stringify(f.payload)
+      )
+      inserted++
+    }
+    handle.exec('COMMIT')
+    return inserted
+  } catch (err) {
+    try { handle.exec('ROLLBACK') } catch { /* already closed */ }
+    console.error('[store] recordRawFramesBatch failed:', err)
+    return 0
+  }
+}
+
+export function getRawFrames(params?: {
+  scopeIds?: string[]
+  sinceTs?: number
+  untilTs?: number
+  kinds?: string[]
+  limit?: number
+}): RawFrameRow[] {
+  const handle = getDb()
+  if (!handle) return []
+
+  const where: string[] = []
+  const args: Array<string | number> = []
+
+  if (params?.scopeIds && params.scopeIds.length > 0) {
+    where.push(`scope_id IN (${params.scopeIds.map(() => '?').join(',')})`)
+    args.push(...params.scopeIds)
+  }
+  if (params?.kinds && params.kinds.length > 0) {
+    where.push(`kind IN (${params.kinds.map(() => '?').join(',')})`)
+    args.push(...params.kinds)
+  }
+  if (params?.sinceTs != null && Number.isFinite(params.sinceTs)) {
+    where.push(`arrival_ts >= ?`)
+    args.push(Math.round(params.sinceTs))
+  }
+  if (params?.untilTs != null && Number.isFinite(params.untilTs)) {
+    where.push(`arrival_ts <= ?`)
+    args.push(Math.round(params.untilTs))
+  }
+
+  const limit = params?.limit != null && params.limit > 0 ? Math.min(200_000, Math.round(params.limit)) : 50_000
+  const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+  const sql = `SELECT id, arrival_ts, venue_ts, kind, scope_id, payload FROM raw_frames ${clause} ORDER BY arrival_ts ASC, id ASC LIMIT ?`
+  args.push(limit)
+
+  try {
+    const rows = handle.prepare(sql).all(...args) as Array<Record<string, unknown>>
+    const out: RawFrameRow[] = []
+    for (const r of rows) {
+      let parsed: unknown = null
+      try {
+        parsed = JSON.parse(str(r.payload))
+      } catch {
+        parsed = str(r.payload)
+      }
+      out.push({
+        seq: num(r.id),
+        arrivalTs: num(r.arrival_ts),
+        venueTs: r.venue_ts == null ? null : num(r.venue_ts),
+        kind: str(r.kind),
+        scopeId: str(r.scope_id),
+        payload: parsed,
+      })
+    }
+    return out
+  } catch (err) {
+    console.error('[store] getRawFrames failed:', err)
+    return []
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -685,6 +832,7 @@ export function pruneOldData(force = false): void {
     handle.exec(`DELETE FROM snapshots WHERE ts < ${now - SNAPSHOT_RETENTION_MS}`)
     handle.exec(`DELETE FROM trades    WHERE ts < ${now - TRADE_RETENTION_MS}`)
     handle.exec(`DELETE FROM journal   WHERE ts < ${now - JOURNAL_RETENTION_MS}`)
+    handle.exec(`DELETE FROM raw_frames WHERE arrival_ts < ${now - RAW_FRAME_RETENTION_MS}`)
   } catch (err) {
     console.error('[store] prune failed:', err)
   }
@@ -706,7 +854,7 @@ export function storeStats(): StoreStats {
   }
   const handle = getDb()
   if (!handle) return out
-  for (const t of ['snapshots', 'trades', 'signals', 'orders', 'fills', 'positions', 'journal']) {
+  for (const t of ['snapshots', 'trades', 'signals', 'orders', 'fills', 'positions', 'journal', 'raw_frames']) {
     try {
       out.tables[t] = num(handle.prepare(`SELECT COUNT(*) AS c FROM ${t}`).get()?.c)
     } catch { out.tables[t] = -1 }

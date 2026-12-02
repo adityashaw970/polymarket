@@ -33,9 +33,9 @@
 // describe a book that never existed at any instant, and storing that is worse
 // than storing nothing: the gap is visible, the fiction is not.
 
-import { getClobFeed, type BookReading, type BookState } from './clob-ws'
+import { getClobFeed, type BookReading, type BookState, type RawFrameEvent } from './clob-ws'
 import { FLOW_LOOKBACK_MS, computeFairValueFromFlow } from './fair-value'
-import { getTrades } from './store/db'
+import { getTrades, recordRawFrame } from './store/db'
 import {
   cadenceStats,
   forgetToken,
@@ -85,6 +85,8 @@ interface Lease {
   since: number
   /** Book emits observed. Diagnostic — most are throttled out of the store. */
   frames: number
+  /** Raw frames persisted for deterministic replay. */
+  rawFrames: number
   desyncs: number
   lastFrameAt: number | null
 }
@@ -108,6 +110,7 @@ export interface RecorderFeed {
   bookStatus(tokenId: string): BookState
   on(event: 'book', listener: (tokenId: string, reading: BookReading) => void): unknown
   on(event: 'desync', listener: (tokenId: string, reason: string) => void): unknown
+  on(event: 'raw_frame', listener: (ev: RawFrameEvent) => void): unknown
 }
 
 export class BookRecorder {
@@ -143,6 +146,7 @@ export class BookRecorder {
           expiresAt: now + LEASE_MS,
           since: now,
           frames: 0,
+          rawFrames: 0,
           desyncs: 0,
           lastFrameAt: null,
         })
@@ -192,6 +196,37 @@ export class BookRecorder {
       // and frozen levels; the honest record is the absence of rows until a fresh
       // snapshot arrives, and `getBook` already refuses to hand it over.
     })
+
+    feed.on('raw_frame', (ev) => {
+      const lease = this.leases.get(ev.scopeId)
+      if (!lease) return
+      if (
+        recordRawFrame({
+          arrivalTs: ev.arrivalTs,
+          venueTs: ev.venueTs,
+          kind: ev.kind,
+          scopeId: ev.scopeId,
+          payload: ev.frame,
+        })
+      ) {
+        lease.rawFrames++
+      }
+    })
+  }
+
+  /**
+   * Append an exogenous live feed frame (`feed_score`, `feed_odds`, `regime_marker`)
+   * into the event-sourced `raw_frames` log so ReplayClock replays books + feeds in sync.
+   */
+  recordFeedEvent(
+    scopeId: string,
+    kind: 'feed_score' | 'feed_odds' | 'regime_marker',
+    payload: unknown,
+    arrivalTs = Date.now(),
+    venueTs?: number | null,
+  ): boolean {
+    if (!scopeId) return false
+    return recordRawFrame({ arrivalTs, venueTs, kind, scopeId, payload })
   }
 
   /**
@@ -307,6 +342,7 @@ export class BookRecorder {
       ...cadenceStats(lease.tokenId, toleranceMs),
       bookState: feed.bookStatus(lease.tokenId),
       frames: lease.frames,
+      rawFrames: lease.rawFrames,
       desyncs: lease.desyncs,
       lastFrameAt: lease.lastFrameAt,
       leaseExpiresInMs: Math.max(0, lease.expiresAt - now),
@@ -326,6 +362,7 @@ export class BookRecorder {
 export interface RecorderTokenStatus extends CadenceStats {
   bookState: BookState
   frames: number
+  rawFrames: number
   desyncs: number
   lastFrameAt: number | null
   leaseExpiresInMs: number
