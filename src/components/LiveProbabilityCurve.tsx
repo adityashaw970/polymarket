@@ -1,16 +1,29 @@
 'use client'
 
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import type { LiveMarketData } from '../../pages/api/live-orderbook'
+import type { LiveMarketData, LiveOrderbookResponse } from '../../pages/api/live-orderbook'
 import type { ImbalanceHistoryPoint, PriceHistoryApiResponse, PriceHistoryPoint } from '../../pages/api/price-history'
 import type { LiveMatchTelemetry } from './EsportsStreamPlayer'
 import type { LiveTokenStreamState } from '../hooks/usePolymarketLiveStream'
 import { blendSeriesWinProb, computeLiveEsportsWinProb, mr12MapWinProb, type LiveSportsScoreState } from '../hooks/usePolymarketSportsStream'
+import { useCryptoSpotLead } from '../hooks/useCryptoSpotLead'
 import { analyzeEsportsAdversarialTraps } from '../engines/esports-quant'
 import { invLogit, logit } from '../engines/quant-alpha'
+import { predictProbabilityCurve, type CurvePredictionResult } from '../engines/curve-predictor'
+import {
+  analyzeLeaderVsPolymarket,
+  computeNext30sTargetProb,
+  type LeaderAnalysisResult,
+  type LeaderSeriesPayload,
+  type Next30sTargetResult,
+  type ParentMarketRelation,
+} from '../engines/leader-curve'
+import { parseEsportsMarketKind } from '../engines/esports/market-kind'
+import type { Cs2BuyTier } from '../engines/esports/cs2-model'
 import type { FeedLagStats } from '../engines/feed-lag'
 import type { TruthEstimate } from '../engines/truth-engine'
 import type { WalletSkillReport } from '../engines/wallet-skill'
+import type { PriceDriversReport } from '../engines/factor-attribution'
 
 type TimeMode = 'all' | 'game' | 'live'
 type PriceDisplayMode = 'ask' | 'mid'
@@ -18,6 +31,8 @@ type PriceDisplayMode = 'ask' | 'mid'
 export interface LiveProbabilityCurveProps {
   market: LiveMarketData
   eventTitle: string
+  /** All sibling markets in the same event (used to resolve liquid parent leader curve from t₀ → NOW). */
+  eventMarkets?: LiveMarketData[]
   matchedMatch?: LiveMatchTelemetry | null
   /** Real-time Polymarket sports/esports score WebSocket state. */
   liveSportsScore?: LiveSportsScoreState | null
@@ -27,6 +42,12 @@ export interface LiveProbabilityCurveProps {
   truthEstimate?: TruthEstimate | null
   /** Skill-attributed wallet reports keyed by tokenId. */
   walletSkillByToken?: Record<string, WalletSkillReport>
+  /** Online factor attribution & IC admission report. */
+  priceDrivers?: PriceDriversReport | null
+  /** Structural fair probability implied by coupled sibling markets (e.g. Bo3 series tree). */
+  structuralFairProb?: number | null
+  /** Server-resolved esports telemetry (carries teamASide, economy, mobaObjectives). */
+  serverEsportsMatch?: LiveOrderbookResponse['esportsMatch'] | null
   /** Increments / updates whenever parent refreshes live orderbook data. */
   computedAt?: string
   /** Real-time millisecond WebSocket book updates per tokenId. */
@@ -76,7 +97,7 @@ const OUTCOME_COLORS = [
 ]
 
 const REAL_MODEL_COLOR = '#34d399' // Emerald dashed line for Real Live Match / Model %
-const EARLY_LEAD_COLOR = '#c084fc' // Purple glow line for Anticipatory Early-Lead (ahead of Polymarket)
+const LEADER_CURVE_COLOR = '#fbbf24' // Amber-Gold Real Causal Leader Curve (Binance Spot / Parent Market / Sharp Odds)
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v))
@@ -367,11 +388,15 @@ function teamTokensAlign(outcomeName: string, teamName: string): boolean {
 export function LiveProbabilityCurve({
   market,
   eventTitle,
+  eventMarkets,
   matchedMatch,
   liveSportsScore,
   feedLag,
   truthEstimate,
   walletSkillByToken,
+  priceDrivers,
+  structuralFairProb,
+  serverEsportsMatch,
   computedAt,
   liveStreamBooks,
   wsConnected = false,
@@ -388,6 +413,87 @@ export function LiveProbabilityCurve({
   const [hoveredWhaleId, setHoveredWhaleId] = useState<string | null>(null)
   const [showImbalance, setShowImbalance] = useState(true)
   const [showWhales, setShowWhales] = useState(true)
+  const [showLeaderCurve, setShowLeaderCurve] = useState(true)
+  const [showCalibratedLeader, setShowCalibratedLeader] = useState(true)
+  const [selectedLeaderId, setSelectedLeaderId] = useState<string | null>(null)
+  const [showLiveControls, setShowLiveControls] = useState(false)
+  const [liveLeaderBuf, setLiveLeaderBuf] = useState<{
+    marketId: string
+    bySource: Record<string, Array<{ t: number; p: number; spot?: number }>>
+  }>({ marketId: market.marketId, bySource: {} })
+  const lastPostLeaderRef = useRef<Record<string, { ts: number; p: number }>>({})
+  const [liveOverride, setLiveOverride] = useState<{
+    marketId: string
+    aliveA: number | null
+    aliveB: number | null
+    buyTierA: Cs2BuyTier | null
+    buyTierB: Cs2BuyTier | null
+    bombPlanted: boolean | null
+    teamASide: 'CT' | 'T' | null
+  }>({
+    marketId: market.marketId,
+    aliveA: null,
+    aliveB: null,
+    buyTierA: null,
+    buyTierB: null,
+    bombPlanted: null,
+    teamASide: null,
+  })
+
+  const activeOverride = useMemo(
+    () =>
+      liveOverride.marketId === market.marketId
+        ? liveOverride
+        : {
+            marketId: market.marketId,
+            aliveA: null,
+            aliveB: null,
+            buyTierA: null,
+            buyTierB: null,
+            bombPlanted: null,
+            teamASide: null,
+          },
+    [liveOverride, market.marketId],
+  )
+  const hasManualOverride =
+    activeOverride.aliveA != null ||
+    activeOverride.aliveB != null ||
+    activeOverride.buyTierA != null ||
+    activeOverride.buyTierB != null ||
+    activeOverride.bombPlanted != null ||
+    activeOverride.teamASide != null
+
+  const updateOverride = useCallback(
+    (patch: Partial<Omit<typeof liveOverride, 'marketId'>>) => {
+      setLiveOverride((prev) => {
+        const base =
+          prev.marketId === market.marketId
+            ? prev
+            : {
+                marketId: market.marketId,
+                aliveA: null,
+                aliveB: null,
+                buyTierA: null,
+                buyTierB: null,
+                bombPlanted: null,
+                teamASide: null,
+              }
+        return { ...base, ...patch }
+      })
+    },
+    [market.marketId],
+  )
+  const resetOverride = useCallback(() => {
+    setLiveOverride({
+      marketId: market.marketId,
+      aliveA: null,
+      aliveB: null,
+      buyTierA: null,
+      buyTierB: null,
+      bombPlanted: null,
+      teamASide: null,
+    })
+  }, [market.marketId])
 
   const clipId = useId().replace(/:/g, '')
   const scrubberRef = useRef<HTMLDivElement | null>(null)
@@ -431,7 +537,81 @@ export function LiveProbabilityCurve({
     [displayTokens],
   )
 
-  const historyReqKey = `${tokenIdsParam}:${mode}`
+  // Automatically resolve the most liquid parent market in the same event (e.g. Match Winner -> Map 2 / O/U 2.5 / Handicap -1.5)
+  const parentLink = useMemo<{
+    parentToken: string
+    parentRelation: ParentMarketRelation
+    parentInvert: boolean
+    parentLabel: string
+    bestOf: number
+    parentLine?: number
+  } | null>(() => {
+    if (!eventMarkets || eventMarkets.length < 2 || displayTokens.length === 0) return null
+    const curParsed = parseEsportsMarketKind({
+      marketTitle: market.title,
+      question: market.question,
+      outcomes: displayTokens.map((t) => t.outcomeName),
+    })
+    const k = curParsed.kind.k
+    if (k !== 'MAP_WINNER' && k !== 'TOTAL_MAPS' && k !== 'SERIES_HANDICAP') return null
+
+    // Find the liquid Match Winner market in this event
+    const parentMkt = eventMarkets.find((m) => {
+      if (m.marketId === market.marketId || !m.tokens || m.tokens.length < 2) return false
+      const pk = parseEsportsMarketKind({
+        marketTitle: m.title,
+        question: m.question,
+        outcomes: m.tokens.map((t) => t.outcomeName),
+      }).kind.k
+      return pk === 'MATCH_WINNER'
+    })
+    if (!parentMkt || !parentMkt.tokens[0]) return null
+
+    const targetOutcome0 = displayTokens[0].outcomeName || ''
+    const parentOutcome0 = parentMkt.tokens[0].outcomeName || ''
+    const parentOutcome1 = parentMkt.tokens[1]?.outcomeName || ''
+    const bestOf = matchedMatch?.bestOf ?? serverEsportsMatch?.bestOf ?? 3
+
+    if (k === 'MAP_WINNER') {
+      const invert =
+        !teamTokensAlign(targetOutcome0, parentOutcome0) &&
+        teamTokensAlign(targetOutcome0, parentOutcome1)
+      return {
+        parentToken: parentMkt.tokens[0].tokenId,
+        parentRelation: 'match_to_map',
+        parentInvert: invert,
+        parentLabel: 'Match Winner',
+        bestOf,
+      }
+    }
+
+    if (k === 'TOTAL_MAPS') {
+      const isUnder = /\b(under|no)\b/i.test(targetOutcome0)
+      return {
+        parentToken: parentMkt.tokens[0].tokenId,
+        parentRelation: isUnder ? 'match_to_total_maps_under' : 'match_to_total_maps_over',
+        parentInvert: false,
+        parentLabel: 'Match Winner',
+        bestOf,
+        parentLine: curParsed.kind.line,
+      }
+    }
+
+    // SERIES_HANDICAP
+    const invert =
+      !teamTokensAlign(targetOutcome0, parentOutcome0) &&
+      teamTokensAlign(targetOutcome0, parentOutcome1)
+    return {
+      parentToken: parentMkt.tokens[0].tokenId,
+      parentRelation: invert ? 'match_to_handicap_b' : 'match_to_handicap_a',
+      parentInvert: false,
+      parentLabel: 'Match Winner',
+      bestOf,
+      parentLine: curParsed.kind.line,
+    }
+  }, [eventMarkets, market.marketId, market.title, market.question, displayTokens, matchedMatch?.bestOf, serverEsportsMatch?.bestOf])
+
+  const historyReqKey = `${tokenIdsParam}:${mode}:${parentLink?.parentToken ?? ''}:${parentLink?.parentRelation ?? ''}`
   const historyData = historyState.key === historyReqKey ? historyState.data : null
   const loadingHistory = Boolean(tokenIdsParam) && historyState.key !== historyReqKey
 
@@ -445,6 +625,14 @@ export function LiveProbabilityCurve({
       question: market.question || '',
       endDate: market.endDate || '',
     })
+    if (parentLink) {
+      qs.set('parentToken', parentLink.parentToken)
+      qs.set('parentRelation', parentLink.parentRelation)
+      qs.set('parentInvert', parentLink.parentInvert ? '1' : '0')
+      qs.set('parentLabel', parentLink.parentLabel)
+      qs.set('bestOf', String(parentLink.bestOf))
+      if (parentLink.parentLine != null) qs.set('parentLine', String(parentLink.parentLine))
+    }
     fetch(`/api/price-history?${qs.toString()}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((json: PriceHistoryApiResponse | null) => {
@@ -461,7 +649,7 @@ export function LiveProbabilityCurve({
         }
       })
     return () => { cancelled = true }
-  }, [tokenIdsParam, mode, market.title, market.question, market.endDate, eventTitle, historyReqKey])
+  }, [tokenIdsParam, mode, market.title, market.question, market.endDate, eventTitle, parentLink, historyReqKey])
 
   // Compute live spot probabilities per outcome:
   // - `midProbs`: true midpoint (tight book <=12c) or anchored Gamma / CLOB / trade price
@@ -582,15 +770,16 @@ export function LiveProbabilityCurve({
             const last = curArr[curArr.length - 1]
             const prevP = last?.p ?? lastApiP
             const spikeRejected = !liveBookTight[idx] && prevP != null && Math.abs(p - prevP) > 0.12
-            if (!spikeRejected && (!last || ts - last.t >= minPriceStepMs)) {
+            const movedEnough = last != null && Math.abs(p - last.p) >= 0.002 && ts - last.t >= 1_000
+            if (!spikeRejected && (!last || ts - last.t >= minPriceStepMs || movedEnough)) {
               const updated = [...curArr, { t: ts, p, fv: t.signal?.signal?.fairValue?.fairValue }]
-              if (updated.length > 220) updated.shift()
+              if (updated.length > 360) updated.shift()
               nextPrices[t.tokenId] = updated
               changed = true
             }
           }
 
-          // Capture ms-precision orderbook imbalance sample per team
+          // Capture ms-precision orderbook telemetry sample per team (imbalance + microprice + spread + depth)
           const ws = liveStreamBooks?.[t.tokenId]
           const imbTs = ws && ws.venueTs > 0 ? ws.venueTs : (ws?.updatedAt ?? ts)
           const rawImb = ws ? ws.imbalance : t.analytics?.bidAskImbalance
@@ -599,7 +788,20 @@ export function LiveProbabilityCurve({
             const curImb = nextImbs[t.tokenId] ?? []
             const lastImb = curImb[curImb.length - 1]
             if (!lastImb || (imbTs > lastImb.t && (Math.abs(imb - lastImb.imb) >= 0.002 || imbTs - lastImb.t >= 250))) {
-              const updatedImb = [...curImb, { t: imbTs, imb }]
+              const bidUsd = ws ? ws.bids.slice(0, 10).reduce((s, l) => s + l.price * l.size, 0) : undefined
+              const askUsd = ws ? ws.asks.slice(0, 10).reduce((s, l) => s + l.price * l.size, 0) : undefined
+              const updatedImb = [
+                ...curImb,
+                {
+                  t: imbTs,
+                  imb,
+                  micro: ws && Number.isFinite(ws.microprice) ? ws.microprice : undefined,
+                  microDeltaCents: ws && Number.isFinite(ws.microMinusMidCents) ? ws.microMinusMidCents : undefined,
+                  spread: ws && Number.isFinite(ws.spread) ? ws.spread : t.analytics?.spread,
+                  bidUsd,
+                  askUsd,
+                },
+              ]
               if (updatedImb.length > 600) updatedImb.shift()
               nextImbs[t.tokenId] = updatedImb
               changed = true
@@ -889,8 +1091,10 @@ export function LiveProbabilityCurve({
       fillableAskUsd: askDepthUsd,
       fillableBidUsd: bidDepthUsd,
       cancelSkew: earlyLeadInfo?.cancelSkew ?? 0,
+      feedLagStatus: feedLag?.status ?? null,
+      feedLagMs: feedLag?.medianLagMs ?? null,
     })
-  }, [displayTokens, liveStreamBooks, effectiveMatch, midProbs, realModelInfo, earlyLeadInfo])
+  }, [displayTokens, liveStreamBooks, effectiveMatch, midProbs, realModelInfo, earlyLeadInfo, feedLag])
 
   // Build merged outcome lines + ms-precision orderbook imbalance history for every team
   const lines: OutcomeLine[] = useMemo(() => {
@@ -989,7 +1193,426 @@ export function LiveProbabilityCurve({
 
   const isZoomed = zoomRange[0] > 0.001 || zoomRange[1] < 0.999
 
-  // SVG Layout dimensions
+  // Live Binance direct spot lead (<50ms) when viewing a crypto strike / Up-Down market
+  const cryptoIsAbove = useMemo(() => {
+    const q = (market.question || market.title || '').toLowerCase()
+    return !/\b(below|under|dip|drop|down)\b/.test(q)
+  }, [market.question, market.title])
+  const { cryptoLead } = useCryptoSpotLead({
+    asset: historyData?.cryptoModel?.asset ?? null,
+    strikePrice: historyData?.cryptoModel?.strikePrice ?? null,
+    endDate: market.endDate ?? null,
+    isAboveStrike: cryptoIsAbove,
+  })
+
+  // Advanced Causal Scenario Engine (anchored CS2/Val MR12 DP + MOBA + Crypto branches, strictly 30s)
+  const curvePrediction: CurvePredictionResult | null = useMemo(() => {
+    const tok0 = displayTokens[0]
+    if (!tok0) return null
+    const ws0 = liveStreamBooks?.[tok0.tokenId]
+    const p0 = currentTokenProbs[0] ?? ws0?.midpoint ?? tok0.analytics?.midpoint ?? 0.5
+    const qLower = (market.question || market.title || '').toLowerCase()
+    const isPropMarket = /\b(o\/u|over\/under|total|handicap|spread|kill|both teams)\b/i.test(qLower)
+    const mapMatch = qLower.match(/\bmap\s*(\d+)\s*winner\b/i)
+    const reqMap = mapMatch ? Number(mapMatch[1]) : null
+
+    let esportsInput: Parameters<typeof predictProbabilityCurve>[0]['esports'] = null
+    if (effectiveMatch && !isPropMarket) {
+      const activeMapNum = effectiveMatch.mapScore[0] + effectiveMatch.mapScore[1] + 1
+      const isMapWinnerMarket = reqMap != null && reqMap === activeMapNum
+      const primaryOutcome = tok0.outcomeName || 'Outcome A'
+      let invertForOutcome0 = false
+      if (displayTokens.length >= 2) {
+        if (
+          teamTokensAlign(displayTokens[1].outcomeName, effectiveMatch.teamA) &&
+          !teamTokensAlign(primaryOutcome, effectiveMatch.teamA)
+        ) {
+          invertForOutcome0 = true
+        } else if (teamTokensAlign(primaryOutcome, effectiveMatch.teamB)) {
+          invertForOutcome0 = true
+        }
+      }
+
+      const rawSide =
+        activeOverride.teamASide ??
+        effectiveMatch.teamASide ??
+        serverEsportsMatch?.teamASide ??
+        'unknown'
+      const mergedSide: 'CT' | 'T' | 'unknown' =
+        rawSide === 'CT' || rawSide === 'T' ? rawSide : 'unknown'
+      const mergedEconomy =
+        activeOverride.buyTierA || activeOverride.buyTierB
+          ? {
+              ...(effectiveMatch.economy ?? serverEsportsMatch?.economy ?? {}),
+              buyTierA: activeOverride.buyTierA ?? effectiveMatch.economy?.buyTierA ?? serverEsportsMatch?.economy?.buyTierA,
+              buyTierB: activeOverride.buyTierB ?? effectiveMatch.economy?.buyTierB ?? serverEsportsMatch?.economy?.buyTierB,
+            }
+          : (effectiveMatch.economy ?? serverEsportsMatch?.economy ?? null)
+      const mergedLiveRound =
+        activeOverride.aliveA != null || activeOverride.aliveB != null || activeOverride.bombPlanted != null
+          ? {
+              ...(effectiveMatch.liveRound ?? serverEsportsMatch?.liveRound ?? {}),
+              aliveA: activeOverride.aliveA ?? effectiveMatch.liveRound?.aliveA ?? 5,
+              aliveB: activeOverride.aliveB ?? effectiveMatch.liveRound?.aliveB ?? 5,
+              bombPlanted: activeOverride.bombPlanted ?? effectiveMatch.liveRound?.bombPlanted ?? false,
+            }
+          : (effectiveMatch.liveRound ?? serverEsportsMatch?.liveRound ?? null)
+
+      const mergedMoba =
+        effectiveMatch.mobaObjectives ??
+        serverEsportsMatch?.mobaObjectives ??
+        (effectiveMatch.goldLead != null || effectiveMatch.gameTimeSec != null
+          ? {
+              goldLead: effectiveMatch.goldLead,
+              gameTimeSec: effectiveMatch.gameTimeSec,
+            }
+          : null)
+
+      esportsInput = {
+        game: effectiveMatch.game,
+        teamA: effectiveMatch.teamA,
+        teamB: effectiveMatch.teamB,
+        bestOf: effectiveMatch.bestOf,
+        mapScore: effectiveMatch.mapScore,
+        roundScore: effectiveMatch.roundScore,
+        currentMap: effectiveMatch.currentMap,
+        teamASide: mergedSide,
+        isMapWinnerMarket,
+        invertForOutcome0,
+        sportsbookProbTeamA: effectiveMatch.sportsbookProbTeamA ?? serverEsportsMatch?.sportsbookProbTeamA ?? null,
+        economy: mergedEconomy,
+        liveRound: mergedLiveRound,
+        moba: mergedMoba,
+        hasManualOverride,
+      }
+    }
+
+    const skillReport0 = walletSkillByToken?.[tok0.tokenId]
+    const smartFlowScore =
+      skillReport0 && skillReport0.uniqueWallets > 0
+        ? clampSigned(skillReport0.effectiveSmartFlowScore)
+        : null
+
+    return predictProbabilityCurve({
+      currentProb: p0,
+      outcomeName: tok0.outcomeName || 'Outcome A',
+      opponentName: displayTokens[1]?.outcomeName || 'Outcome B',
+      truthEstimate,
+      feedLag,
+      priceDrivers,
+      structuralProb: structuralFairProb ?? null,
+      micro: {
+        microMinusMidCents: ws0?.microMinusMidCents ?? null,
+        ofiZScore: ws0?.ofiZScore ?? null,
+        cancelSkew: ws0?.cancelSkew ?? earlyLeadInfo?.cancelSkew ?? null,
+        hawkesImbalance: ws0?.hawkesImbalance ?? null,
+        smartFlowScore,
+        bookTrust: ws0?.robustTrust ?? null,
+        vpin: ws0?.vpin ?? earlyLeadInfo?.vpin ?? null,
+        spread: ws0?.spread ?? tok0.analytics?.spread ?? null,
+      },
+      esports: esportsInput,
+      cryptoLead,
+      horizonsSec: [0, 5, 10, 15, 20, 25, 30],
+    })
+  }, [
+    displayTokens,
+    liveStreamBooks,
+    currentTokenProbs,
+    market.question,
+    market.title,
+    effectiveMatch,
+    serverEsportsMatch,
+    activeOverride,
+    hasManualOverride,
+    walletSkillByToken,
+    truthEstimate,
+    feedLag,
+    priceDrivers,
+    structuralFairProb,
+    earlyLeadInfo,
+    cryptoLead,
+  ])
+
+  // ── 1-Second Live External Leader Recorder (Binance WS, Sharp Sportsbook Odds, Live Score DP) ──
+  // Appends live external truth ticks locally in <1s AND persists to SQLite `leader_series`
+  // so real causal leader curves accumulate continuously instead of starting empty!
+  useEffect(() => {
+    const tok0 = displayTokens[0]
+    if (!tok0) return
+    const now = Date.now()
+    const ticksToRecord: Array<{
+      tokenId: string
+      ts: number
+      source: 'crypto_binance' | 'sharp_odds' | 'live_score'
+      label: string
+      prob: number
+      spot?: number
+    }> = []
+
+    if (cryptoLead && Number.isFinite(cryptoLead.probFromSpot)) {
+      ticksToRecord.push({
+        tokenId: tok0.tokenId,
+        ts: now,
+        source: 'crypto_binance',
+        label: `Binance ${cryptoLead.asset} Spot → Digital %`,
+        prob: cryptoLead.probFromSpot,
+        spot: cryptoLead.spotPrice,
+      })
+    }
+
+    const sbA = effectiveMatch?.sportsbookProbTeamA ?? serverEsportsMatch?.sportsbookProbTeamA ?? null
+    if (sbA != null && Number.isFinite(sbA) && sbA > 0.01 && sbA < 0.99 && effectiveMatch) {
+      const qLow = (market.question || market.title || '').toLowerCase()
+      const isMatchWinner = !/\b(map\s*\d+|handicap|spread|total|o\/u|over\/under|kill|round)\b/i.test(qLow)
+      if (isMatchWinner) {
+        let alignedSb = sbA
+        if (
+          displayTokens.length >= 2 &&
+          teamTokensAlign(displayTokens[1].outcomeName, effectiveMatch.teamA) &&
+          !teamTokensAlign(tok0.outcomeName, effectiveMatch.teamA)
+        ) {
+          alignedSb = 1 - sbA
+        } else if (teamTokensAlign(tok0.outcomeName, effectiveMatch.teamB)) {
+          alignedSb = 1 - sbA
+        }
+        ticksToRecord.push({
+          tokenId: tok0.tokenId,
+          ts: now,
+          source: 'sharp_odds',
+          label: 'Sharp Sportsbook Odds (1s)',
+          prob: clamp01(alignedSb),
+        })
+      }
+    }
+
+    if (realModelInfo?.isExogenous && Number.isFinite(realModelInfo.prob) && !cryptoLead) {
+      ticksToRecord.push({
+        tokenId: tok0.tokenId,
+        ts: now,
+        source: 'live_score',
+        label: `${realModelInfo.sourceLabel} (1s)`,
+        prob: realModelInfo.prob,
+      })
+    }
+
+    if (ticksToRecord.length === 0) return
+
+    const freshTicks = ticksToRecord.filter((tk) => {
+      const key = `${tk.tokenId}:${tk.source}`
+      const prev = lastPostLeaderRef.current[key]
+      if (prev && now - prev.ts < 1_000) return false
+      if (prev && Math.abs(tk.prob - prev.p) < 0.0015 && now - prev.ts < 5_000) return false
+      lastPostLeaderRef.current[key] = { ts: now, p: tk.prob }
+      return true
+    })
+
+    if (freshTicks.length === 0) return
+
+    let cancelled = false
+    queueMicrotask(() => {
+      if (cancelled) return
+      setLiveLeaderBuf((prev) => {
+        const same = prev.marketId === market.marketId
+        const nextBySource: Record<string, Array<{ t: number; p: number; spot?: number }>> = same
+          ? { ...prev.bySource }
+          : {}
+        for (const tk of freshTicks) {
+          const cur = nextBySource[tk.source] ?? []
+          const next = [...cur, { t: tk.ts, p: tk.prob, spot: tk.spot }]
+          if (next.length > 400) next.shift()
+          nextBySource[tk.source] = next
+        }
+        return { marketId: market.marketId, bySource: nextBySource }
+      })
+    })
+
+    fetch('/api/record-leader', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ticks: freshTicks }),
+    }).catch(() => { /* ignore background recorder errors */ })
+
+    return () => { cancelled = true }
+  }, [
+    displayTokens,
+    market.marketId,
+    market.question,
+    market.title,
+    cryptoLead,
+    effectiveMatch,
+    serverEsportsMatch,
+    realModelInfo,
+  ])
+
+  // Merge API historical leader curves (Binance klines, Liquid Parent Implied, SQLite 1s)
+  // with live session-recorded ticks (Binance <50ms WS, Sharp Odds 1s, Live Score 1s)
+  const allLeaderSeries: LeaderSeriesPayload[] = useMemo(() => {
+    const merged = new Map<string, LeaderSeriesPayload>()
+    const apiList = historyData?.leaderSeries ?? []
+    for (const s of apiList) {
+      merged.set(s.kind, { ...s, points: [...s.points] })
+    }
+
+    const activeBuf = liveLeaderBuf.marketId === market.marketId ? liveLeaderBuf.bySource : {}
+    const appendSource = (
+      kind: LeaderSeriesPayload['kind'],
+      defaultLabel: string,
+      defaultDetail: string,
+      pts: Array<{ t: number; p: number; spot?: number }>,
+    ) => {
+      if (pts.length === 0) return
+      const existing = merged.get(kind)
+      if (existing) {
+        const lastT = existing.points.length > 0 ? existing.points[existing.points.length - 1].t : 0
+        const toAdd = pts.filter((p) => p.t > lastT)
+        if (toAdd.length > 0) {
+          existing.points = [...existing.points, ...toAdd]
+        }
+      } else if (pts.length >= 2) {
+        merged.set(kind, {
+          id: `live_${kind}`,
+          label: defaultLabel,
+          kind,
+          detail: defaultDetail,
+          points: pts,
+        })
+      }
+    }
+
+    if (activeBuf.crypto_binance) {
+      appendSource(
+        'crypto_binance',
+        `Binance ${cryptoLead?.asset ?? 'Spot'} → Digital %`,
+        'Direct Binance <50ms WebSocket spot probability curve',
+        activeBuf.crypto_binance,
+      )
+    }
+    if (activeBuf.sharp_odds) {
+      appendSource(
+        'sharp_odds',
+        'Sharp Sportsbook Odds (1s)',
+        '1s recorded de-vigged external sportsbook curve',
+        activeBuf.sharp_odds,
+      )
+    }
+    if (activeBuf.live_score) {
+      appendSource(
+        'live_score',
+        `${realModelInfo?.sourceLabel ?? 'Live Score DP'} (1s)`,
+        '1s recorded live game-state model probability curve',
+        activeBuf.live_score,
+      )
+    }
+
+    // Priority order: Crypto Binance > Liquid Esports Parent Sibling > Sharp Sportsbook Odds > Live Score DP
+    const rank = (k: LeaderSeriesPayload['kind']) =>
+      k === 'crypto_binance' ? 0 : k === 'esports_sibling' ? 1 : k === 'sharp_odds' ? 2 : 3
+    return Array.from(merged.values()).sort((a, b) => rank(a.kind) - rank(b.kind))
+  }, [historyData?.leaderSeries, liveLeaderBuf, market.marketId, cryptoLead?.asset, realModelInfo?.sourceLabel])
+
+  const activeLeader: LeaderSeriesPayload | null = useMemo(() => {
+    if (allLeaderSeries.length === 0) return null
+    if (selectedLeaderId) {
+      const found = allLeaderSeries.find((s) => s.id === selectedLeaderId)
+      if (found) return found
+    }
+    return allLeaderSeries[0]
+  }, [allLeaderSeries, selectedLeaderId])
+
+  const leaderAnalysis: LeaderAnalysisResult | null = useMemo(() => {
+    if (!activeLeader || !lines[0]) return null
+    const tok0 = displayTokens[0]
+    const ws0 = tok0 ? liveStreamBooks?.[tok0.tokenId] : undefined
+    const liveLeaderProb =
+      activeLeader.kind === 'crypto_binance' && cryptoLead
+        ? cryptoLead.probFromSpot
+        : activeLeader.points[activeLeader.points.length - 1]?.p
+    const secondaryLeader = allLeaderSeries.find((s) => s.id !== activeLeader.id) ?? null
+    const currentSecondaryLeaderProb = secondaryLeader
+      ? secondaryLeader.kind === 'crypto_binance' && cryptoLead
+        ? cryptoLead.probFromSpot
+        : secondaryLeader.points[secondaryLeader.points.length - 1]?.p ?? null
+      : null
+    const curBidUsd = ws0 ? ws0.bids.slice(0, 10).reduce((s, l) => s + l.price * l.size, 0) : null
+    const curAskUsd = ws0 ? ws0.asks.slice(0, 10).reduce((s, l) => s + l.price * l.size, 0) : null
+
+    return analyzeLeaderVsPolymarket({
+      leader: activeLeader,
+      polyPoints: lines[0].history,
+      currentPolyProb: lines[0].currentProb,
+      currentLeaderProb: liveLeaderProb,
+      secondaryLeader,
+      currentSecondaryLeaderProb,
+      microHistory: lines[0].imbalanceHistory,
+      currentMicro: {
+        imb: ws0?.imbalance ?? lines[0].currentImbalance,
+        microDeltaCents: ws0?.microMinusMidCents ?? null,
+        bidUsd: curBidUsd,
+        askUsd: curAskUsd,
+      },
+      whales: whaleMarkers.map((w) => ({
+        ts: w.ts,
+        side: w.side,
+        outcomeIndex: w.outcomeIndex,
+        notionalUsd: w.notionalUsd,
+      })),
+    })
+  }, [activeLeader, allLeaderSeries, displayTokens, liveStreamBooks, lines, cryptoLead, whaleMarkers])
+
+  // Explicit, quant-honest Next <=30s Predicted Probability Value (strictly gated against lagging feeds)
+  const next30sTarget: Next30sTargetResult | null = useMemo(() => {
+    const tok0 = displayTokens[0]
+    const line0 = lines[0]
+    if (!tok0 || !line0) return null
+    const ws0 = liveStreamBooks?.[tok0.tokenId]
+    const skill0 = walletSkillByToken?.[tok0.tokenId]
+    const smartFlow =
+      skill0 && skill0.uniqueWallets > 0
+        ? clampSigned(skill0.effectiveSmartFlowScore)
+        : null
+
+    return computeNext30sTargetProb({
+      currentPolyProb: line0.currentProb,
+      leaderAnalysis,
+      feedLagStatus: feedLag?.status ?? null,
+      feedLagMs: feedLag?.medianLagMs ?? null,
+      micro: {
+        microMinusMidCents: ws0?.microMinusMidCents ?? null,
+        ofiZScore: ws0?.ofiZScore ?? null,
+        cancelSkew: ws0?.cancelSkew ?? earlyLeadInfo?.cancelSkew ?? null,
+        smartFlowScore: smartFlow,
+        bookTrust: ws0?.robustTrust ?? null,
+        spread: ws0?.spread ?? tok0.analytics?.spread ?? null,
+      },
+      manualOverrideProb: hasManualOverride ? (curvePrediction?.causalAnchorProb ?? null) : null,
+    })
+  }, [
+    displayTokens,
+    lines,
+    liveStreamBooks,
+    walletSkillByToken,
+    leaderAnalysis,
+    feedLag,
+    earlyLeadInfo,
+    hasManualOverride,
+    curvePrediction,
+  ])
+
+  // Points displayed for the active leader curve (Basis-Calibrated online transfer vs Raw external curve)
+  const displayedLeaderPoints = useMemo(() => {
+    if (!activeLeader) return []
+    if (
+      showCalibratedLeader &&
+      leaderAnalysis?.ready &&
+      leaderAnalysis.calibratedPoints.length >= 2
+    ) {
+      return leaderAnalysis.calibratedPoints
+    }
+    return activeLeader.points
+  }, [activeLeader, showCalibratedLeader, leaderAnalysis])
+
+  // Full-width SVG layout (100% of plotW dedicated to real curves from t_0 -> NOW — zero fake flat-line box)
   const W = 900
   const H = 280
   const PAD_L = showImbalance ? 42 : 14
@@ -1024,6 +1647,36 @@ export function LiveProbabilityCurve({
       }
     })
   }, [lines, tMin, tMax, toX, toY, PAD_L, plotH, plotW])
+
+  // Real Causal Leader Curve SVG Path + Dislocation Shading Ribbon (t_0 -> NOW)
+  const leaderSvg = useMemo(() => {
+    if (!showLeaderCurve || !activeLeader || displayedLeaderPoints.length < 2 || !lines[0]) return null
+    const windowed = sliceSeriesToWindow(displayedLeaderPoints, tMin, tMax)
+    if (windowed.length < 2) return null
+
+    const coords = windowed.map((pt) => ({ x: toX(pt.t), y: toY(pt.p), pt }))
+    const path = buildSmoothSvgPath(
+      coords.map((c) => ({ x: c.x, y: c.y })),
+      PAD_T,
+      PAD_T + plotH,
+      1.5,
+    )
+
+    // Build closed dislocation ribbon between Leader curve and Polymarket Outcome 0 curve
+    const polyHist = lines[0].history
+    const upperPts: string[] = []
+    const lowerPts: string[] = []
+    for (const c of coords) {
+      const nearPoly = findNearestPoint(polyHist, c.pt.t)
+      if (!nearPoly) continue
+      upperPts.push(`${c.x.toFixed(2)},${c.y.toFixed(2)}`)
+      lowerPts.push(`${c.x.toFixed(2)},${toY(nearPoly.p).toFixed(2)}`)
+    }
+    const ribbonPoints = upperPts.length >= 2 ? [...upperPts, ...lowerPts.reverse()].join(' ') : ''
+    const lastCoord = coords[coords.length - 1]
+
+    return { path, ribbonPoints, lastCoord }
+  }, [showLeaderCurve, activeLeader, displayedLeaderPoints, lines, tMin, tMax, toX, toY, PAD_T, plotH])
 
   const selectedLine = lines[selectedTokenIndex] ?? lines[0] ?? null
   const selectedWs = selectedLine ? liveStreamBooks?.[selectedLine.tokenId] : undefined
@@ -1104,8 +1757,13 @@ export function LiveProbabilityCurve({
       }
     }
 
-    return { t: targetT, x: toX(targetT), vals, nearWhale }
-  }, [hoverIdx, gridPts, lines, toX, hoveredWhaleId, visibleWhales, spanMs])
+    const nearLeader =
+      showLeaderCurve && activeLeader && displayedLeaderPoints.length >= 2
+        ? findNearestPoint(displayedLeaderPoints, targetT)
+        : null
+
+    return { t: targetT, x: toX(targetT), vals, nearWhale, nearLeader }
+  }, [hoverIdx, gridPts, lines, selectedTokenIndex, toX, hoveredWhaleId, visibleWhales, spanMs, showLeaderCurve, activeLeader, displayedLeaderPoints])
 
   const zoomBy = useCallback(
     (factor: number, centerFrac?: number) => {
@@ -1152,7 +1810,7 @@ export function LiveProbabilityCurve({
       }
       return
     }
-    const frac = (relX - PAD_L) / plotW
+    const frac = clamp01((relX - PAD_L) / Math.max(1, plotW))
     const idx = Math.max(0, Math.min(gridPts.length - 1, Math.round(frac * (gridPts.length - 1))))
     setHoverIdx(idx)
     if (svgDrag) {
@@ -1314,6 +1972,31 @@ export function LiveProbabilityCurve({
             </>
           ) : (
             <span className="text-slate-400">Live dual-outcome {priceDisplay === 'ask' ? 'Buy Ask (+0.5¢)' : 'Midpoint'} curve</span>
+          )}
+          {next30sTarget && (
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-mono font-bold ${
+                next30sTarget.hasGenuineLead
+                  ? next30sTarget.deltaCents >= 0
+                    ? 'bg-emerald-500/18 border-emerald-400/45 text-emerald-200'
+                    : 'bg-rose-500/18 border-rose-400/45 text-rose-200'
+                  : next30sTarget.status === 'NO_LEAD_POLY_AHEAD'
+                    ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                    : 'bg-white/6 border-white/15 text-slate-200'
+              }`}
+              title={next30sTarget.sourceSummary}
+            >
+              🎯 Next 30s: {(next30sTarget.targetProb * 100).toFixed(1)}%
+              {next30sTarget.hasGenuineLead && Math.abs(next30sTarget.deltaCents) >= 0.4 ? (
+                <span className={next30sTarget.deltaCents > 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                  ({next30sTarget.deltaCents > 0 ? '↑ +' : '↓ '}{next30sTarget.deltaCents.toFixed(1)}¢)
+                </span>
+              ) : (
+                <span className="text-[10px] font-normal opacity-80">
+                  [{next30sTarget.status === 'NO_LEAD_POLY_AHEAD' ? 'Poly ahead — no free-feed lead' : 'Synced'}]
+                </span>
+              )}
+            </span>
           )}
           {earlyLeadInfo && (
             <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-purple-500/15 border border-purple-400/30 text-purple-200 font-mono font-bold">
@@ -1583,25 +2266,82 @@ export function LiveProbabilityCurve({
               )
             })}
 
-            {/* Early-Lead Forward Projection Vector */}
-            {!isZoomed && earlyLeadInfo && svgPaths[0] && Math.abs(earlyLeadInfo.deltaCents) >= 0.3 && (
+            {/* Real External Causal Leader Curve (t₀ → NOW: Binance Spot / Liquid Parent Implied / 1s Sharp Odds) */}
+            {leaderSvg && activeLeader && (
               <g>
-                <line
-                  x1={svgPaths[0].lastCoord.x}
-                  y1={svgPaths[0].lastCoord.y}
-                  x2={Math.min(PAD_L + plotW + 18, svgPaths[0].lastCoord.x + 18)}
-                  y2={toY(earlyLeadInfo.prob)}
-                  stroke={EARLY_LEAD_COLOR}
-                  strokeWidth={2}
-                  strokeDasharray="3 2"
-                  opacity={0.95}
+                {leaderSvg.ribbonPoints && (
+                  <polygon
+                    points={leaderSvg.ribbonPoints}
+                    fill={
+                      ((showCalibratedLeader ? leaderAnalysis?.calibratedGapCents : leaderAnalysis?.currentGapCents) ?? 0) >= 0
+                        ? 'rgba(16, 185, 129, 0.13)'
+                        : 'rgba(244, 63, 94, 0.13)'
+                    }
+                    stroke="none"
+                  />
+                )}
+                <path
+                  d={leaderSvg.path}
+                  fill="none"
+                  stroke="rgba(251, 191, 36, 0.30)"
+                  strokeWidth={5}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
                 />
-                <circle
-                  cx={Math.min(PAD_L + plotW + 18, svgPaths[0].lastCoord.x + 18)}
-                  cy={toY(earlyLeadInfo.prob)}
-                  r={3.5}
-                  fill={EARLY_LEAD_COLOR}
+                <path
+                  d={leaderSvg.path}
+                  fill="none"
+                  stroke={LEADER_CURVE_COLOR}
+                  strokeWidth={2.1}
+                  strokeDasharray="6 3"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
                 />
+                {!isZoomed && leaderSvg.lastCoord && (
+                  <>
+                    <circle cx={leaderSvg.lastCoord.x} cy={leaderSvg.lastCoord.y} r={7.5} fill="rgba(251, 191, 36, 0.25)" />
+                    <circle cx={leaderSvg.lastCoord.x} cy={leaderSvg.lastCoord.y} r={3.5} fill={LEADER_CURVE_COLOR} stroke="#080c14" strokeWidth={1} />
+                  </>
+                )}
+              </g>
+            )}
+
+            {/* Next <=30s Directional Target Marker at NOW (ONLY when a genuine leading signal exists) */}
+            {!isZoomed && next30sTarget && next30sTarget.hasGenuineLead && Math.abs(next30sTarget.deltaCents) >= 0.4 && svgPaths[0] && (
+              <g>
+                {(() => {
+                  const curX = Math.min(PAD_L + plotW - 2, svgPaths[0].lastCoord.x)
+                  const curY = svgPaths[0].lastCoord.y
+                  const tgtY = toY(next30sTarget.targetProb)
+                  const isUp = next30sTarget.deltaCents > 0
+                  const col = isUp ? '#34d399' : '#fb7185'
+                  const bandTopY = toY(next30sTarget.bandHigh)
+                  const bandBotY = toY(next30sTarget.bandLow)
+                  return (
+                    <>
+                      <line
+                        x1={curX}
+                        y1={bandTopY}
+                        x2={curX}
+                        y2={bandBotY}
+                        stroke={col}
+                        strokeOpacity={0.35}
+                        strokeWidth={5}
+                        strokeLinecap="round"
+                      />
+                      <line
+                        x1={curX}
+                        y1={curY}
+                        x2={curX}
+                        y2={tgtY}
+                        stroke={col}
+                        strokeWidth={2}
+                        strokeDasharray="2 2"
+                      />
+                      <circle cx={curX} cy={tgtY} r={4.5} fill={col} stroke="#080c14" strokeWidth={1.3} />
+                    </>
+                  )
+                })()}
               </g>
             )}
 
@@ -1766,7 +2506,7 @@ export function LiveProbabilityCurve({
             )
           })}
 
-          {/* Hover crosshair across Probability + Dotted Imbalance curves */}
+          {/* Hover crosshair across Probability, Real Causal Leader & Dotted Imbalance curves */}
           {hoverInfo && (
             <g>
               <line
@@ -1777,6 +2517,16 @@ export function LiveProbabilityCurve({
                 stroke="rgba(255,255,255,0.28)"
                 strokeDasharray="3 3"
               />
+              {hoverInfo.nearLeader && (
+                <circle
+                  cx={hoverInfo.x}
+                  cy={toY(hoverInfo.nearLeader.p)}
+                  r={4.5}
+                  fill={LEADER_CURVE_COLOR}
+                  stroke="#080c14"
+                  strokeWidth={1.5}
+                />
+              )}
               {hoverInfo.vals.map(v => (
                 <React.Fragment key={v.name}>
                   <circle
@@ -1803,7 +2553,7 @@ export function LiveProbabilityCurve({
           )}
         </svg>
 
-        {/* Hover floating tooltip with exact ms timestamps for Prob, Imbalance, and Whales */}
+        {/* Hover floating tooltip with exact ms timestamps for Prob, Causal Leader, Imbalance, and Whales */}
         {hoverInfo && !svgDrag && (
           <div
             className="pointer-events-none absolute top-2 left-12 rounded-lg bg-[#0d1422]/95 border border-white/15 px-3 py-2 text-xs shadow-xl backdrop-blur max-w-sm"
@@ -1852,13 +2602,58 @@ export function LiveProbabilityCurve({
                   </div>
                 </div>
               )}
+              {hoverInfo.nearLeader && activeLeader && (
+                <div className="flex items-center justify-between gap-4 pt-1 border-t border-amber-400/25">
+                  <span className="text-amber-300 font-semibold truncate max-w-44">
+                    ⚡ {activeLeader.label}{showCalibratedLeader && leaderAnalysis?.ready ? ' (Cal)' : ''}
+                  </span>
+                  <span className="text-amber-200 font-bold shrink-0">
+                    {(hoverInfo.nearLeader.p * 100).toFixed(1)}%{' '}
+                    {hoverInfo.vals[0] && (
+                      <span
+                        className={
+                          hoverInfo.nearLeader.p >= hoverInfo.vals[0].prob ? 'text-emerald-300' : 'text-rose-300'
+                        }
+                      >
+                        ({hoverInfo.nearLeader.p - hoverInfo.vals[0].prob >= 0 ? '+' : ''}
+                        {((hoverInfo.nearLeader.p - hoverInfo.vals[0].prob) * 100).toFixed(1)}¢)
+                      </span>
+                    )}
+                  </span>
+                </div>
+              )}
               {realModelInfo && (
                 <div className="flex items-center justify-between gap-4 pt-1 border-t border-white/10">
                   <span className="text-emerald-400 font-semibold">Real Live %</span>
                   <span className="text-emerald-300 font-bold">{(realModelInfo.prob * 100).toFixed(1)}%</span>
                 </div>
               )}
-              {earlyLeadInfo && (
+              {next30sTarget && (
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-mono font-bold ${
+                next30sTarget.hasGenuineLead
+                  ? next30sTarget.deltaCents >= 0
+                    ? 'bg-emerald-500/18 border-emerald-400/45 text-emerald-200'
+                    : 'bg-rose-500/18 border-rose-400/45 text-rose-200'
+                  : next30sTarget.status === 'NO_LEAD_POLY_AHEAD'
+                    ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                    : 'bg-white/6 border-white/15 text-slate-200'
+              }`}
+              title={next30sTarget.sourceSummary}
+            >
+              🎯 Next 30s: {(next30sTarget.targetProb * 100).toFixed(1)}%
+              {next30sTarget.hasGenuineLead && Math.abs(next30sTarget.deltaCents) >= 0.4 ? (
+                <span className={next30sTarget.deltaCents > 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                  ({next30sTarget.deltaCents > 0 ? '↑ +' : '↓ '}{next30sTarget.deltaCents.toFixed(1)}¢)
+                </span>
+              ) : (
+                <span className="text-[10px] font-normal opacity-80">
+                  [{next30sTarget.status === 'NO_LEAD_POLY_AHEAD' ? 'Poly ahead — no free-feed lead' : 'Synced'}]
+                </span>
+              )}
+            </span>
+          )}
+          {earlyLeadInfo && (
                 <div className="flex items-center justify-between gap-4">
                   <span className="text-purple-300 font-semibold">⚡ Quant Lead</span>
                   <span className="text-purple-200 font-bold">{(earlyLeadInfo.prob * 100).toFixed(1)}%</span>
@@ -1946,6 +2741,30 @@ export function LiveProbabilityCurve({
             </button>
             <button
               type="button"
+              onClick={() => setShowLeaderCurve(v => !v)}
+              className={`px-2 py-0.5 rounded border transition cursor-pointer ${
+                showLeaderCurve
+                  ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                  : 'border-white/10 bg-white/3 text-slate-500 hover:text-slate-300'
+              }`}
+              title="Toggle real external causal leader curve (Binance Spot / Liquid Parent Market / 1s Sharp Odds)"
+            >
+              ⚡ Leader Curve{' '}
+              {leaderAnalysis
+                ? `(${
+                    (showCalibratedLeader && leaderAnalysis.ready
+                      ? leaderAnalysis.calibratedGapCents
+                      : leaderAnalysis.currentGapCents) >= 0
+                      ? '+'
+                      : ''
+                  }${(showCalibratedLeader && leaderAnalysis.ready
+                    ? leaderAnalysis.calibratedGapCents
+                    : leaderAnalysis.currentGapCents
+                  ).toFixed(1)}¢)`
+                : ''}
+            </button>
+            <button
+              type="button"
               onClick={() => setShowWhales(v => !v)}
               className={`px-2 py-0.5 rounded border transition cursor-pointer ${
                 showWhales
@@ -2005,6 +2824,330 @@ export function LiveProbabilityCurve({
           </div>
         </div>
       </div>
+
+        {/* ── Real Causal Leader Curve & 1s Recorder Panel (Zero Fake Price Extrapolation) ── */}
+        {showLeaderCurve && (
+          <div className="mt-2.5 rounded-xl border border-amber-400/25 bg-linear-to-br from-amber-950/15 via-[#0b1120] to-slate-950/85 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border border-amber-400/45 bg-amber-500/15 text-amber-200">
+                  <span className="w-2.5 h-0.5 bg-amber-400 inline-block border-t border-dashed border-amber-200" />
+                  ⚡ CAUSAL LEADER (t₀ → NOW)
+                </span>
+                {allLeaderSeries.length > 0 ? (
+                  allLeaderSeries.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => setSelectedLeaderId(s.id)}
+                      className={`px-2 py-0.5 rounded text-[10px] font-mono cursor-pointer border transition ${
+                        activeLeader?.id === s.id
+                          ? 'border-amber-400/50 bg-amber-500/20 text-amber-100 font-bold'
+                          : 'border-white/10 bg-white/4 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {s.label} ({s.points.length})
+                    </button>
+                  ))
+                ) : (
+                  <span className="text-[11px] text-slate-400">
+                    Recording 1s external leader ticks into SQLite — open a Crypto strike/Up-Down market (Binance klines + &lt;50ms WS) or an Esports sub-market (Map Winner / O/U / Handicap) for immediate full-history leader overlay.
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 font-mono text-[11px] flex-wrap">
+                {leaderAnalysis && leaderAnalysis.ready && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCalibratedLeader((v) => !v)}
+                    className={`px-2 py-0.5 rounded border text-[10px] font-bold cursor-pointer transition ${
+                      showCalibratedLeader
+                        ? 'border-sky-400/45 bg-sky-500/15 text-sky-200'
+                        : 'border-white/15 bg-white/5 text-slate-400 hover:text-white'
+                    }`}
+                    title="Online multi-factor VFF-RLS discovers which real factors (imbalance, whale flow, micro-mid, depth, secondary leader, basis) explain the gap and implements learned weights into itself to drive deviation toward 0c"
+                  >
+                    {showCalibratedLeader ? '✓ Self-Learned Factors' : 'Raw External'}
+                  </button>
+                )}
+                {next30sTarget && (
+                  <span
+                    className={`px-2 py-0.5 rounded font-bold border ${
+                      next30sTarget.hasGenuineLead
+                        ? next30sTarget.deltaCents >= 0
+                          ? 'border-emerald-400/45 bg-emerald-500/18 text-emerald-200'
+                          : 'border-rose-400/45 bg-rose-500/18 text-rose-200'
+                        : next30sTarget.status === 'NO_LEAD_POLY_AHEAD'
+                          ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                          : 'border-white/10 bg-white/5 text-slate-300'
+                    }`}
+                    title={next30sTarget.sourceSummary}
+                  >
+                    🎯 Next 30s: {(next30sTarget.targetProb * 100).toFixed(1)}%{' '}
+                    {next30sTarget.hasGenuineLead && Math.abs(next30sTarget.deltaCents) >= 0.4
+                      ? `(${next30sTarget.deltaCents > 0 ? '+' : ''}${next30sTarget.deltaCents.toFixed(1)}¢)`
+                      : next30sTarget.status === 'NO_LEAD_POLY_AHEAD'
+                        ? '(Poly Ahead)'
+                        : '(Synced)'}
+                  </span>
+                )}
+                {leaderAnalysis && (
+                  <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10 text-slate-200">
+                    {showCalibratedLeader && leaderAnalysis.ready ? 'Cal' : 'Raw'}{' '}
+                    <strong className="text-amber-300">
+                      {(
+                        (showCalibratedLeader && leaderAnalysis.ready
+                          ? leaderAnalysis.currentCalibratedProb
+                          : leaderAnalysis.currentLeaderProb) * 100
+                      ).toFixed(1)}%
+                    </strong>
+                    {' vs Poly '}
+                    <strong className="text-sky-300">{(leaderAnalysis.currentPolyProb * 100).toFixed(1)}%</strong>
+                  </span>
+                )}
+                {curvePrediction?.domain === 'esports_shooter' && (
+                  <button
+                    type="button"
+                    onClick={() => setShowLiveControls(v => !v)}
+                    className={`px-2 py-0.5 rounded border text-[10px] font-bold cursor-pointer transition ${
+                      showLiveControls || hasManualOverride
+                        ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
+                        : 'border-white/15 bg-white/5 text-slate-300 hover:bg-white/10'
+                    }`}
+                    title="Input live intra-round state (kills/alive/buy/bomb) from a low-latency stream or GOTV"
+                  >
+                    🎛 Live Round Input {hasManualOverride ? '●' : ''}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Empirical Lead-Lag & Out-of-Sample Catch-Up Proof */}
+            {leaderAnalysis && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/3 border border-white/6 text-[10.5px] font-mono">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border ${
+                      leaderAnalysis.leadStatus === 'LEADER_LEADS'
+                        ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
+                        : leaderAnalysis.leadStatus === 'POLY_LEADS'
+                          ? 'border-rose-400/40 bg-rose-500/15 text-rose-300'
+                          : 'border-sky-400/35 bg-sky-500/15 text-sky-300'
+                    }`}
+                  >
+                    {leaderAnalysis.leadStatus === 'LEADER_LEADS'
+                      ? `⚡ LEADER LEADS +${leaderAnalysis.bestLagSec}s`
+                      : leaderAnalysis.leadStatus === 'POLY_LEADS'
+                        ? `⚠ POLY LEADS ${Math.abs(leaderAnalysis.bestLagSec)}s`
+                        : leaderAnalysis.leadStatus === 'SYNCED'
+                          ? '✓ SYNCED'
+                          : '● MEASURING'}
+                  </span>
+                  <span className="font-sans text-slate-300">
+                    {next30sTarget ? next30sTarget.sourceSummary : leaderAnalysis.verdictHeadline}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-3 text-[10px] text-slate-400 flex-wrap">
+                  {leaderAnalysis.ready && (
+                    <span>
+                      Deviation MAE:{' '}
+                      <strong className="text-slate-400">{leaderAnalysis.meanAbsGapCents.toFixed(1)}¢</strong>
+                      {' → '}
+                      <strong className={leaderAnalysis.calibratedMaeCents < leaderAnalysis.meanAbsGapCents ? 'text-emerald-300' : 'text-sky-300'}>
+                        {leaderAnalysis.calibratedMaeCents.toFixed(1)}¢
+                      </strong>
+                      {leaderAnalysis.deviationReductionPct > 0 && (
+                        <strong className="text-emerald-400 ml-1">
+                          (-{leaderAnalysis.deviationReductionPct}%)
+                        </strong>
+                      )}
+                    </span>
+                  )}
+                  {leaderAnalysis.catchupRatePct != null && (
+                    <span>
+                      Catch-Up:{' '}
+                      <strong className={leaderAnalysis.catchupRatePct >= 60 ? 'text-emerald-300' : 'text-amber-300'}>
+                        {leaderAnalysis.catchupRatePct}% ({leaderAnalysis.catchupHits}/{leaderAnalysis.catchupEvents})
+                      </strong>
+                    </span>
+                  )}
+                  <span className="text-emerald-400/80">● 1s SQLite Recorder ON</span>
+                </div>
+              </div>
+            )}
+
+            {/* Self-Learned Multi-Factor Attribution Strip (WHICH exact factors drove deviation toward 0c & auto-implemented weights) */}
+            {leaderAnalysis && leaderAnalysis.ready && leaderAnalysis.learnedFactors.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-sky-950/20 border border-sky-400/20 text-[10px] font-mono">
+                <span className="text-sky-300 font-bold shrink-0">
+                  🧠 Deviation Closed By:
+                </span>
+                {leaderAnalysis.learnedFactors.slice(0, 6).map((f) => (
+                  <span
+                    key={f.id}
+                    title={`Self-learned VFF-RLS weight w=${f.weight >= 0 ? '+' : ''}${f.weight.toFixed(2)} · corr with gap r=${f.corrWithGap.toFixed(2)} · live=${f.liveValue} — automatically implemented into live curve`}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
+                      Math.abs(f.contributionCents) >= 0.4
+                        ? f.contributionCents > 0
+                          ? 'border-emerald-400/35 bg-emerald-500/12 text-emerald-200'
+                          : 'border-rose-400/35 bg-rose-500/12 text-rose-200'
+                        : 'border-white/10 bg-white/4 text-slate-400'
+                    }`}
+                  >
+                    <span className="font-sans text-slate-200">{f.label}</span>
+                    <span className="text-slate-400">({f.liveValue})</span>
+                    <strong className={f.contributionCents >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                      {f.contributionCents >= 0 ? '+' : ''}{f.contributionCents.toFixed(1)}¢
+                    </strong>
+                    <span className="text-[9px] text-slate-400">
+                      {f.explainedSharePct}% · w={f.weight >= 0 ? '+' : ''}{f.weight.toFixed(2)}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {/* Optional 1-Click Live Intra-Round / Economy Input Bar (CS2 / Valorant) */}
+            {curvePrediction?.domain === 'esports_shooter' && showLiveControls && effectiveMatch && (
+              <div className="rounded-lg border border-emerald-400/25 bg-emerald-950/20 p-2.5 space-y-2 text-[10.5px] font-mono">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-emerald-300 font-bold">
+                    ⚡ Instant Live Causal State ({effectiveMatch.teamA} vs {effectiveMatch.teamB}) — exact MR12 + Economy DP
+                  </span>
+                  {hasManualOverride && (
+                    <button
+                      type="button"
+                      onClick={resetOverride}
+                      className="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-400/35 text-rose-200 cursor-pointer hover:bg-rose-500/30"
+                    >
+                      Reset Override
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-slate-400">Alive:</span>
+                    <span className="text-sky-300">{effectiveMatch.teamA.slice(0, 8)}</span>
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <button
+                        key={`a-${n}`}
+                        type="button"
+                        onClick={() => updateOverride({ aliveA: n })}
+                        className={`w-5 h-5 rounded text-[10px] font-bold cursor-pointer ${
+                          (activeOverride.aliveA ?? 5) === n && activeOverride.aliveA != null
+                            ? 'bg-sky-500 text-slate-950'
+                            : 'bg-white/8 text-slate-300 hover:bg-white/15'
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                    <span className="text-slate-500">v</span>
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <button
+                        key={`b-${n}`}
+                        type="button"
+                        onClick={() => updateOverride({ aliveB: n })}
+                        className={`w-5 h-5 rounded text-[10px] font-bold cursor-pointer ${
+                          (activeOverride.aliveB ?? 5) === n && activeOverride.aliveB != null
+                            ? 'bg-rose-500 text-slate-950'
+                            : 'bg-white/8 text-slate-300 hover:bg-white/15'
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-slate-400">Buy A/B:</span>
+                    {(['FULL', 'FORCE', 'ECO', 'PISTOL'] as const).map((tier) => (
+                      <button
+                        key={`ba-${tier}`}
+                        type="button"
+                        onClick={() => updateOverride({ buyTierA: tier })}
+                        className={`px-1.5 py-0.5 rounded text-[9.5px] cursor-pointer ${
+                          activeOverride.buyTierA === tier
+                            ? 'bg-sky-500/35 border border-sky-400 text-sky-100'
+                            : 'bg-white/6 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {tier}
+                      </button>
+                    ))}
+                    <span className="text-slate-500">/</span>
+                    {(['FULL', 'FORCE', 'ECO'] as const).map((tier) => (
+                      <button
+                        key={`bb-${tier}`}
+                        type="button"
+                        onClick={() => updateOverride({ buyTierB: tier })}
+                        className={`px-1.5 py-0.5 rounded text-[9.5px] cursor-pointer ${
+                          activeOverride.buyTierB === tier
+                            ? 'bg-rose-500/35 border border-rose-400 text-rose-100'
+                            : 'bg-white/6 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {tier}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-slate-400">Side A:</span>
+                    {(['CT', 'T'] as const).map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => updateOverride({ teamASide: s })}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                          (activeOverride.teamASide ?? effectiveMatch.teamASide) === s
+                            ? s === 'CT'
+                              ? 'bg-sky-500/35 border border-sky-400 text-sky-100'
+                              : 'bg-amber-500/35 border border-amber-400 text-amber-100'
+                            : 'bg-white/6 text-slate-400'
+                        }`}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => updateOverride({ bombPlanted: !(activeOverride.bombPlanted ?? false) })}
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                        activeOverride.bombPlanted
+                          ? 'bg-rose-500/35 border border-rose-400 text-rose-100'
+                          : 'bg-white/6 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      💣 {activeOverride.bombPlanted ? 'Bomb Planted' : 'No Plant'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Anchored Discrete Next-Event Impact (Exact CS2/Val/MOBA/Crypto Jump Sizes) */}
+            {curvePrediction && curvePrediction.sensitivities.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-white/6 text-[10px] font-mono">
+                <span className="text-slate-400 font-semibold">Exact Event Jump Sizes:</span>
+                {curvePrediction.sensitivities.slice(0, 5).map((s) => (
+                  <span
+                    key={s.event}
+                    title={s.note}
+                    className="px-2 py-0.5 rounded bg-white/4 border border-white/8 text-slate-300"
+                  >
+                    {s.event}:{' '}
+                    <strong className={s.deltaCents >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                      {s.deltaCents >= 0 ? '+' : ''}{s.deltaCents.toFixed(1)}¢
+                    </strong>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
       {/* ── Bottom Footer: Clickable Outcome Chips + ASK/MID + ALL | GAME | LIVE ───── */}
       <div className="flex flex-wrap items-center justify-between gap-3 mt-2 pt-2 border-t border-white/6">

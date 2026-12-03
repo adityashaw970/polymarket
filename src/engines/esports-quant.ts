@@ -93,6 +93,9 @@ export function analyzeEsportsAdversarialTraps(params: {
   fillableBidUsd?: number
   cancelSkew?: number
   secondsDelay?: number
+  /** Empirical feed-lag verdict: suppress STALE_BOOK_SNIPE when BOOK_LEADS (our free feed is slower than Polymarket). */
+  feedLagStatus?: 'FEED_LEADS' | 'SYNCED' | 'BOOK_LEADS' | 'INSUFFICIENT' | 'UNMEASURED' | string | null
+  feedLagMs?: number | null
 }): EsportsTrapSignal[] {
   const traps: EsportsTrapSignal[] = []
   const game = (params.game ?? '').toLowerCase()
@@ -143,7 +146,23 @@ export function analyzeEsportsAdversarialTraps(params: {
   }
 
   // 3. Stream-Delay Snipe vs Maker Quote-Fade
-  if (params.exogenousProb != null && Number.isFinite(params.exogenousProb)) {
+  // Never emit a stale-book snipe if our score feed empirically LAGS the CLOB (BOOK_LEADS / lag < -0.5s),
+  // or at tactical-shooter Rd 0-0 (map break / pre-pistol where neutral model vs book is map-veto pricing, not stale rounds).
+  const bookAheadOfFeed =
+    params.feedLagStatus === 'BOOK_LEADS' ||
+    (params.feedLagMs != null && Number.isFinite(params.feedLagMs) && params.feedLagMs < -500)
+  const isPrePistolZeroZero =
+    isTacticalShooter &&
+    params.roundScore != null &&
+    params.roundScore[0] === 0 &&
+    params.roundScore[1] === 0
+
+  if (
+    params.exogenousProb != null &&
+    Number.isFinite(params.exogenousProb) &&
+    !bookAheadOfFeed &&
+    !isPrePistolZeroZero
+  ) {
     const buyEdgeCents = (params.exogenousProb - params.bestAsk) * 100
     const sellEdgeCents = (params.bestBid - params.exogenousProb) * 100
 

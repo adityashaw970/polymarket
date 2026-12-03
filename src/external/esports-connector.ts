@@ -25,6 +25,7 @@ import {
   type Cs2LiveRoundState,
 } from '../engines/esports/cs2-model'
 import { valorantMapWinProb } from '../engines/esports/valorant-model'
+import { computeMobaCausalWinProb, type MobaLiveObjectives } from '../engines/curve-predictor'
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -124,10 +125,12 @@ export interface LiveMatch {
   winProbTeamA: number
   /** Sharp sportsbook implied probability (vig-free) if available */
   sportsbookProbTeamA?: number | null
-  /** Dota 2 gold lead (positive = Radiant/teamA ahead) */
+  /** Dota 2 / LoL gold lead (positive = Radiant/Blue/teamA ahead) */
   goldLead?: number
-  /** Dota 2 elapsed game time in seconds */
+  /** Dota 2 / LoL elapsed game time in seconds */
   gameTimeSec?: number
+  /** Optional MOBA structural objective leads (towers, dragons, barons/roshan, kills). */
+  mobaObjectives?: MobaLiveObjectives
   /** Primary stream URL if known (Twitch, Kick, YouTube) */
   streamUrl: string | null
   /** Ranked live streams for this match (fastest first) */
@@ -342,8 +345,14 @@ export function esportsMatchWinProb(match: LiveMatch): number {
       1.0,
       { economy: match.economy, liveRound: match.liveRound },
     )
-  } else if ((match.game === 'lol' || match.game === 'dota2') && match.goldLead != null) {
-    currentMapProb = mobaWinProbability(match.game, match.goldLead, match.gameTimeSec ?? 1200)
+  } else if ((match.game === 'lol' || match.game === 'dota2') && (match.goldLead != null || match.mobaObjectives != null)) {
+    currentMapProb = match.mobaObjectives
+      ? computeMobaCausalWinProb(match.game, {
+          ...match.mobaObjectives,
+          goldLead: match.goldLead ?? match.mobaObjectives.goldLead,
+          gameTimeSec: match.gameTimeSec ?? match.mobaObjectives.gameTimeSec,
+        })
+      : mobaWinProbability(match.game, match.goldLead ?? 0, match.gameTimeSec ?? 1200)
   }
 
   if (currentMapProb == null) {
@@ -1251,6 +1260,7 @@ async function fetchFromLolEsports(): Promise<LiveMatch[]> {
       const activeGame = gamesList.find(g => g.state === 'inProgress') ?? gamesList[scoreA + scoreB]
       let goldLead: number | undefined
       let gameTimeSec: number | undefined
+      let mobaObjectives: MobaLiveObjectives | undefined
       if (activeGame?.id) {
         try {
           const wResp = await axios.get(`https://feed.lolesports.com/livestats/v1/window/${activeGame.id}`, {
@@ -1258,18 +1268,58 @@ async function fetchFromLolEsports(): Promise<LiveMatch[]> {
           })
           const frames = wResp.data?.frames as Array<{
             rfc460Timestamp?: string
-            blueTeam?: { totalGold?: number; totalKills?: number }
-            redTeam?: { totalGold?: number; totalKills?: number }
+            blueTeam?: {
+              totalGold?: number
+              totalKills?: number
+              towers?: number
+              barons?: number
+              inhibitors?: number
+              dragons?: unknown[]
+            }
+            redTeam?: {
+              totalGold?: number
+              totalKills?: number
+              towers?: number
+              barons?: number
+              inhibitors?: number
+              dragons?: unknown[]
+            }
           }> | undefined
           const lastFrame = frames && frames.length > 0 ? frames[frames.length - 1] : null
-          const blueGold = lastFrame?.blueTeam?.totalGold
-          const redGold = lastFrame?.redTeam?.totalGold
+          const bt = lastFrame?.blueTeam
+          const rt = lastFrame?.redTeam
+          const blueGold = bt?.totalGold
+          const redGold = rt?.totalGold
           if (typeof blueGold === 'number' && typeof redGold === 'number') {
             goldLead = blueGold - redGold
             const firstTs = frames?.[0]?.rfc460Timestamp ? Date.parse(frames[0].rfc460Timestamp) : 0
             const lastTs = lastFrame?.rfc460Timestamp ? Date.parse(lastFrame.rfc460Timestamp) : 0
             if (firstTs > 0 && lastTs > firstTs) {
               gameTimeSec = Math.round((lastTs - firstTs) / 1000)
+            }
+            const towersDiff =
+              typeof bt?.towers === 'number' && typeof rt?.towers === 'number'
+                ? bt.towers - rt.towers
+                : undefined
+            const dragonsDiff =
+              Array.isArray(bt?.dragons) && Array.isArray(rt?.dragons)
+                ? bt.dragons.length - rt.dragons.length
+                : undefined
+            const baronsDiff =
+              typeof bt?.barons === 'number' && typeof rt?.barons === 'number'
+                ? bt.barons - rt.barons
+                : undefined
+            const killsDiff =
+              typeof bt?.totalKills === 'number' && typeof rt?.totalKills === 'number'
+                ? bt.totalKills - rt.totalKills
+                : undefined
+            mobaObjectives = {
+              goldLead,
+              gameTimeSec,
+              towersDiff,
+              dragonsDiff,
+              baronsDiff,
+              killsDiff,
             }
           }
         } catch { /* live stats optional */ }
@@ -1299,6 +1349,7 @@ async function fetchFromLolEsports(): Promise<LiveMatch[]> {
         winProbTeamA: 0.5,
         goldLead,
         gameTimeSec,
+        mobaObjectives,
         streamUrl,
       }
       match.winProbTeamA = esportsMatchWinProb(match)

@@ -2838,11 +2838,19 @@ export function OrderbookDashboard() {
                 <LiveProbabilityCurve
                   market={currentMarket}
                   eventTitle={data.eventTitle}
+                  eventMarkets={data.markets}
                   matchedMatch={esportsStreamData?.matchedMatch ?? null}
+                  serverEsportsMatch={data.esportsMatch ?? null}
                   liveSportsScore={liveSportsScore}
                   feedLag={feedLag}
                   truthEstimate={truthEstimate}
                   walletSkillByToken={walletSkillByToken}
+                  priceDrivers={priceDrivers}
+                  structuralFairProb={
+                    activeEventMatrix?.ranked.find(
+                      (r) => r.tokenId === currentMarket.tokens[0]?.tokenId && Boolean(r.structuralNote),
+                    )?.fairProb ?? null
+                  }
                   computedAt={data.computedAt}
                   liveStreamBooks={wsBooks}
                   wsConnected={wsStats.connected}

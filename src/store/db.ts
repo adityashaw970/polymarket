@@ -45,6 +45,15 @@ export interface SnapshotRow {
   bookHash: string
 }
 
+export interface LeaderTickRow {
+  tokenId: string
+  ts: number
+  source: 'crypto_binance' | 'sharp_odds' | 'live_score' | 'esports_sibling'
+  label: string
+  prob: number
+  spot?: number | null
+}
+
 /** A real observed fill. `hashId` is the on-chain tx hash. */
 export interface TradeRow {
   hashId: string
@@ -248,6 +257,18 @@ CREATE TABLE IF NOT EXISTS raw_frames (
 );
 CREATE INDEX IF NOT EXISTS idx_raw_frames_scope_ts ON raw_frames(scope_id, arrival_ts ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_raw_frames_ts ON raw_frames(arrival_ts DESC);
+
+-- 1-second external causal leader time-series (Binance spot prob, sharp sportsbook odds, live score DP).
+CREATE TABLE IF NOT EXISTS leader_series (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_id TEXT    NOT NULL,
+  ts       INTEGER NOT NULL,
+  source   TEXT    NOT NULL,
+  label    TEXT    NOT NULL,
+  prob     REAL    NOT NULL,
+  spot     REAL
+);
+CREATE INDEX IF NOT EXISTS idx_leader_series_token_ts ON leader_series(token_id, ts DESC);
 `
 
 // ---------------------------------------------------------------------------
@@ -644,6 +665,76 @@ export function getSnapshotSeries(tokenId: string, lookbackMs: number, limit = 2
     return s.all(tokenId, since, limit).map(toSnapshot).reverse()
   } catch (err) {
     console.error('[store] getSnapshotSeries failed:', err)
+    return []
+  }
+}
+
+const lastLeaderWritten = new Map<string, { ts: number; prob: number }>()
+
+/**
+ * Record an external causal leader observation (sharp sportsbook odds, live score DP,
+ * or Binance spot digital probability) at up to 1s resolution, deduplicating identical
+ * values inside a 2s window.
+ */
+export function recordLeaderTick(row: LeaderTickRow): boolean {
+  if (!row.tokenId || !Number.isFinite(row.ts) || !Number.isFinite(row.prob)) return false
+  if (row.prob <= 0.001 || row.prob >= 0.999) return false
+
+  const key = `${row.tokenId}:${row.source}`
+  const prev = lastLeaderWritten.get(key)
+  if (prev && row.ts - prev.ts < 950) return false
+  if (prev && Math.abs(row.prob - prev.prob) < 0.0015 && row.ts - prev.ts < 5_000) return false
+
+  const s = stmt(`
+    INSERT INTO leader_series (token_id, ts, source, label, prob, spot)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `)
+  if (!s) return false
+  try {
+    s.run(
+      row.tokenId,
+      Math.round(row.ts),
+      row.source,
+      row.label || row.source,
+      row.prob,
+      row.spot != null && Number.isFinite(row.spot) ? row.spot : null,
+    )
+    lastLeaderWritten.set(key, { ts: row.ts, prob: row.prob })
+    return true
+  } catch (err) {
+    console.error('[store] recordLeaderTick failed:', err)
+    return false
+  }
+}
+
+/** Recorded external causal leader ticks for a token within `lookbackMs`, OLDEST first. */
+export function getLeaderSeries(
+  tokenId: string,
+  lookbackMs: number,
+  limit = 2000,
+): LeaderTickRow[] {
+  const s = stmt(`
+    SELECT token_id, ts, source, label, prob, spot
+    FROM leader_series
+    WHERE token_id = ? AND ts >= ?
+    ORDER BY ts DESC LIMIT ?
+  `)
+  if (!s) return []
+  try {
+    const since = Date.now() - lookbackMs
+    return s
+      .all(tokenId, since, limit)
+      .map((r) => ({
+        tokenId: str(r.token_id),
+        ts: num(r.ts),
+        source: str(r.source) as LeaderTickRow['source'],
+        label: str(r.label),
+        prob: num(r.prob),
+        spot: r.spot == null ? null : num(r.spot),
+      }))
+      .reverse()
+  } catch (err) {
+    console.error('[store] getLeaderSeries failed:', err)
     return []
   }
 }

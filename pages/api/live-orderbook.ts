@@ -25,7 +25,7 @@ import {
   resolveEsportsOutcomeProb,
   type LiveMatch,
 } from '@/external/esports-connector'
-import { getSnapshotSeries, getTrades } from '@/store/db'
+import { getSnapshotSeries, getTrades, recordLeaderTick } from '@/store/db'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -164,6 +164,9 @@ export interface LiveOrderbookResponse {
     sportsbookProbTeamA?: number | null
     goldLead?: number
     gameTimeSec?: number
+    economy?: LiveMatch['economy']
+    liveRound?: LiveMatch['liveRound']
+    mobaObjectives?: LiveMatch['mobaObjectives']
   } | null
   /**
    * Whether the snapshot series is actually being recorded, and at what cadence.
@@ -556,7 +559,38 @@ async function analyzeToken(
           outcomeName,
           marketContext.outcomeNames ?? [],
         )
-        if (resolved) esportsImpliedProb = resolved.prob
+        if (resolved) {
+          esportsImpliedProb = resolved.prob
+          const nowMs = Date.now()
+          recordLeaderTick({
+            tokenId,
+            ts: nowMs,
+            source: 'live_score',
+            label: `${marketContext.esportsMatch.game.toUpperCase()} Live Score DP`,
+            prob: resolved.prob,
+          })
+          // Also record sharp sportsbook odds when available and aligned to this outcome
+          const sbA = marketContext.esportsMatch.sportsbookProbTeamA
+          if (sbA != null && Number.isFinite(sbA) && sbA > 0.01 && sbA < 0.99) {
+            const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
+            const oNorm = norm(outcomeName)
+            const aNorm = norm(marketContext.esportsMatch.teamA)
+            const bNorm = norm(marketContext.esportsMatch.teamB)
+            const isTeamA = oNorm === aNorm || (aNorm.length >= 3 && oNorm.includes(aNorm)) || (oNorm.length >= 3 && aNorm.includes(oNorm))
+            const isTeamB = oNorm === bNorm || (bNorm.length >= 3 && oNorm.includes(bNorm)) || (oNorm.length >= 3 && bNorm.includes(oNorm))
+            const qLow = (marketContext.question || marketContext.title || '').toLowerCase()
+            const isMatchWinner = !/\b(map\s*\d+|handicap|spread|total|o\/u|over\/under|kill|round)\b/i.test(qLow)
+            if (isMatchWinner && (isTeamA || isTeamB)) {
+              recordLeaderTick({
+                tokenId,
+                ts: nowMs,
+                source: 'sharp_odds',
+                label: 'Sharp Sportsbook Odds (BO3)',
+                prob: isTeamA ? sbA : 1 - sbA,
+              })
+            }
+          }
+        }
       }
     } else {
       try {
@@ -1092,6 +1126,9 @@ export default async function handler(
             sportsbookProbTeamA: esportsMatch.sportsbookProbTeamA,
             goldLead: esportsMatch.goldLead,
             gameTimeSec: esportsMatch.gameTimeSec,
+            economy: esportsMatch.economy,
+            liveRound: esportsMatch.liveRound,
+            mobaObjectives: esportsMatch.mobaObjectives,
           }
         : null,
       recording: recordingStatus(),

@@ -4,23 +4,33 @@ import { useEffect, useRef, useState } from 'react'
 
 const BO3_WS_URL = 'wss://updates.bo3.gg/ws'
 
+export interface Bo3PushEvent {
+  receivedAt: number
+  key?: string
+  action?: string
+  raw: Record<string, unknown>
+}
+
 /**
  * Browser WebSocket subscriber for BO3.gg public live match updates (`wss://updates.bo3.gg/ws`).
  * Fires `onPushUpdate()` immediately when BO3 broadcasts match score/status/odds changes
- * so `/api/esports` refreshes right away without waiting on timer intervals.
+ * (throttled to 350ms) and exposes the raw push frame for zero-hop inspection.
  */
 export function useBo3LiveStream(
   enabled: boolean,
-  onPushUpdate?: () => void,
-): { connected: boolean; lastPushAt: number | null } {
+  onPushUpdate?: (event?: Bo3PushEvent) => void,
+): { connected: boolean; lastPushAt: number | null; lastPushEvent: Bo3PushEvent | null } {
   const [connected, setConnected] = useState(false)
   const [lastPushAt, setLastPushAt] = useState<number | null>(null)
+  const [lastPushEvent, setLastPushEvent] = useState<Bo3PushEvent | null>(null)
   const callbackRef = useRef(onPushUpdate)
-  callbackRef.current = onPushUpdate
+
+  useEffect(() => {
+    callbackRef.current = onPushUpdate
+  }, [onPushUpdate])
 
   useEffect(() => {
     if (!enabled || typeof window === 'undefined') {
-      setConnected(false)
       return
     }
 
@@ -64,13 +74,20 @@ export function useBo3LiveStream(
         if (typeof ev.data !== 'string') return
         if (ev.data === 'pong' || ev.data === 'ping') return
         try {
-          const msg = JSON.parse(ev.data) as { key?: string; action?: string }
+          const msg = JSON.parse(ev.data) as Record<string, unknown>
           if (msg.key === 'system') return
           const now = Date.now()
+          const pushEvent: Bo3PushEvent = {
+            receivedAt: now,
+            key: typeof msg.key === 'string' ? msg.key : undefined,
+            action: typeof msg.action === 'string' ? msg.action : undefined,
+            raw: msg,
+          }
           setLastPushAt(now)
-          if (now - lastTriggerAt >= 750) {
+          setLastPushEvent(pushEvent)
+          if (now - lastTriggerAt >= 350) {
             lastTriggerAt = now
-            callbackRef.current?.()
+            callbackRef.current?.(pushEvent)
           }
         } catch {
           // ignore non-json control frames
@@ -102,5 +119,5 @@ export function useBo3LiveStream(
     }
   }, [enabled])
 
-  return { connected, lastPushAt }
+  return { connected: enabled ? connected : false, lastPushAt, lastPushEvent }
 }

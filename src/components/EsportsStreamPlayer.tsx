@@ -15,6 +15,9 @@ export interface StreamSourceItem {
   label: string
 }
 
+import type { Cs2LiveEconomy, Cs2LiveRoundState } from '../engines/esports/cs2-model'
+import type { MobaLiveObjectives } from '../engines/curve-predictor'
+
 export interface LiveMatchTelemetry {
   matchId: string
   source: string
@@ -27,10 +30,14 @@ export interface LiveMatchTelemetry {
   mapScore: [number, number]
   currentMap: string
   roundScore: [number, number]
+  teamASide?: string
   winProbTeamA: number
   sportsbookProbTeamA?: number | null
   goldLead?: number
   gameTimeSec?: number
+  economy?: Cs2LiveEconomy | null
+  liveRound?: Cs2LiveRoundState | null
+  mobaObjectives?: MobaLiveObjectives | null
 }
 
 interface Props {
